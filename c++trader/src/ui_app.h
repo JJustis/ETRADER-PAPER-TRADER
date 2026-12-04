@@ -1,5 +1,5 @@
 #pragma once
-#include "broker.h"
+#include "brokers/BrokerInterface.h"
 #include "market_data.h"
 #include "autotrader_bot.h"
 #include <deque>
@@ -43,7 +43,7 @@ struct SymbolState {
 
 class UiApp {
 public:
-    UiApp(Broker& broker, MarketData& market, AutoTraderBot& bot);
+    UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot);
 
     void openSymbol(const std::string& symbol, bool select);
     std::set<std::string> openSymbols();
@@ -56,7 +56,7 @@ public:
     void tick(double dt);
 
 private:
-    Broker& broker_;
+    BrokerInterface& broker_;
     MarketData& market_;
     AutoTraderBot& bot_;
 

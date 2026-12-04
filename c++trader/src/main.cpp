@@ -5,7 +5,7 @@
 #include <chrono>
 #include <cstdio>
 
-#include "broker.h"
+#include "brokers/PaperBroker.h"
 #include "market_data.h"
 #include "autotrader_bot.h"
 #include "ui_app.h"
@@ -40,7 +40,7 @@ int main() {
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init(glsl_version);
 
-    Broker broker(10000.0);
+    PaperBroker broker(10000.0);
     MarketData market;
     AutoTraderBot bot(broker, market);
     UiApp app(broker, market, bot);

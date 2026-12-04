@@ -1,5 +1,5 @@
 #pragma once
-#include "broker.h"
+#include "brokers/BrokerInterface.h"
 #include "market_data.h"
 #include "genetic_tuner.h"
 #include <deque>
@@ -24,7 +24,7 @@
 //  - GeneticTuner evolves buffer/cooldown/momentum-guard from real P/L.
 class AutoTraderBot {
 public:
-    AutoTraderBot(Broker& broker, MarketData& market);
+    AutoTraderBot(BrokerInterface& broker, MarketData& market);
 
     bool enabled = false;
     double trade_dollars = 1000.0;
@@ -70,7 +70,7 @@ public:
     Snapshot snapshot(const std::string& symbol);
 
 private:
-    Broker& broker_;
+    BrokerInterface& broker_;
     MarketData& market_;
     std::mutex mu_; // guards shared maps touched by background threads
 

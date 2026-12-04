@@ -1,4 +1,4 @@
-#include "broker.h"
+#include "PaperBroker.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -27,12 +27,12 @@ std::string hhmmss() {
 }
 } // namespace
 
-Broker::Broker(double starting_cash) {
+PaperBroker::PaperBroker(double starting_cash) {
     current_ = "default";
     addAccount("default", starting_cash);
 }
 
-Account& Broker::addAccount(const std::string& nameIn, double cash) {
+Account& PaperBroker::addAccount(const std::string& nameIn, double cash) {
     std::string name = nameIn.empty() ? "default" : nameIn;
     auto it = accounts_.find(name);
     if (it != accounts_.end()) return it->second;
@@ -44,20 +44,20 @@ Account& Broker::addAccount(const std::string& nameIn, double cash) {
     return accounts_[name];
 }
 
-void Broker::setCurrent(const std::string& name) {
+void PaperBroker::setCurrent(const std::string& name) {
     if (accounts_.count(name)) current_ = name;
 }
 
-Account& Broker::acct() { return accounts_[current_]; }
-const Account& Broker::acct() const { return accounts_.at(current_); }
+Account& PaperBroker::acct() { return accounts_[current_]; }
+const Account& PaperBroker::acct() const { return accounts_.at(current_); }
 
-Position& Broker::position(const std::string& symbol) {
+Position& PaperBroker::position(const std::string& symbol) {
     return acct().positions[symbol]; // default-constructs if absent
 }
 
-std::string Broker::nextOrderId() { return hexId(); }
+std::string PaperBroker::nextOrderId() { return hexId(); }
 
-Order& Broker::submitLimit(const std::string& symbol, const std::string& side,
+Order& PaperBroker::submitLimit(const std::string& symbol, const std::string& side,
                           int shares, double limit_price,
                           const std::string& parent_id,
                           const std::string& note, bool allow_short) {
@@ -114,7 +114,7 @@ Order& Broker::submitLimit(const std::string& symbol, const std::string& side,
     return a.orders.back();
 }
 
-std::pair<Order*, Order*> Broker::submitBracket(const std::string& symbol,
+std::pair<Order*, Order*> PaperBroker::submitBracket(const std::string& symbol,
                                                 int shares, double buy_cap,
                                                 double sell_target) {
     Order& parent = submitLimit(symbol, "BUY", shares, buy_cap, "", "bracket parent");
@@ -149,7 +149,7 @@ std::pair<Order*, Order*> Broker::submitBracket(const std::string& symbol,
     return {parentPtr, childPtr};
 }
 
-bool Broker::cancel(const std::string& order_id) {
+bool PaperBroker::cancel(const std::string& order_id) {
     Account& a = acct();
     for (auto& o : a.orders) {
         if (o.id == order_id &&
@@ -175,7 +175,7 @@ bool Broker::cancel(const std::string& order_id) {
     return false;
 }
 
-int Broker::cancelAll() {
+int PaperBroker::cancelAll() {
     int n = 0;
     for (auto& o : acct().orders) {
         if (o.status == "OPEN" || o.status == "PENDING_PARENT") {
@@ -186,7 +186,7 @@ int Broker::cancelAll() {
     return n;
 }
 
-int Broker::cancelAutobotOrders(const std::string& symbol) {
+int PaperBroker::cancelAutobotOrders(const std::string& symbol) {
     int n = 0;
     for (auto& o : acct().orders) {
         if (o.symbol == symbol && o.status == "OPEN" &&
@@ -198,7 +198,7 @@ int Broker::cancelAutobotOrders(const std::string& symbol) {
     return n;
 }
 
-bool Broker::process(const std::string& symbol, double price) {
+bool PaperBroker::process(const std::string& symbol, double price) {
     bool changed = false;
     Account& a = acct();
     for (auto& order : a.orders) {
@@ -252,7 +252,7 @@ bool Broker::process(const std::string& symbol, double price) {
     return changed;
 }
 
-int Broker::panicClose(const std::map<std::string, double>& prices, bool cancel_first) {
+int PaperBroker::panicClose(const std::map<std::string, double>& prices, bool cancel_first) {
     if (cancel_first) cancelAll();
     int sold = 0;
     Account& a = acct();
@@ -290,7 +290,7 @@ int Broker::panicClose(const std::map<std::string, double>& prices, bool cancel_
     return sold;
 }
 
-double Broker::marketValue(const std::map<std::string, double>& prices) const {
+double PaperBroker::marketValue(const std::map<std::string, double>& prices) const {
     double mv = 0.0;
     for (auto& [sym, pos] : acct().positions) {
         if (pos.shares) {
@@ -301,11 +301,11 @@ double Broker::marketValue(const std::map<std::string, double>& prices) const {
     return mv;
 }
 
-double Broker::equity(const std::map<std::string, double>& prices) const {
+double PaperBroker::equity(const std::map<std::string, double>& prices) const {
     return acct().cash + marketValue(prices);
 }
 
-double Broker::unrealized(const std::string& symbol, double price) const {
+double PaperBroker::unrealized(const std::string& symbol, double price) const {
     const Position* pos = nullptr;
     auto it = acct().positions.find(symbol);
     if (it == acct().positions.end() || it->second.shares == 0) return 0.0;
@@ -313,7 +313,7 @@ double Broker::unrealized(const std::string& symbol, double price) const {
     return (price - pos->avg_price) * pos->shares;
 }
 
-double Broker::totalUnrealized(const std::map<std::string, double>& prices) const {
+double PaperBroker::totalUnrealized(const std::map<std::string, double>& prices) const {
     double total = 0.0;
     for (auto& [sym, pos] : acct().positions) {
         if (pos.shares) {
@@ -324,13 +324,13 @@ double Broker::totalUnrealized(const std::map<std::string, double>& prices) cons
     return total;
 }
 
-std::vector<Order*> Broker::fills() {
+std::vector<Order*> PaperBroker::fills() {
     std::vector<Order*> out;
     for (auto& o : acct().orders) if (o.status == "FILLED") out.push_back(&o);
     return out;
 }
 
-std::vector<Order*> Broker::openOrders() {
+std::vector<Order*> PaperBroker::openOrders() {
     std::vector<Order*> out;
     for (auto& o : acct().orders) {
         if (o.status == "OPEN" || o.status == "PENDING_PARENT") out.push_back(&o);

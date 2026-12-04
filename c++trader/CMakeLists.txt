@@ -31,7 +31,7 @@ target_link_libraries(imgui PUBLIC ${GLFW_LIBRARIES} OpenGL::GL)
 add_executable(cpptrader
     src/main.cpp
     src/market_data.cpp
-    src/broker.cpp
+    src/brokers/PaperBroker.cpp
     src/autotrader_bot.cpp
     src/genetic_tuner.cpp
     src/ui_app.cpp

@@ -39,7 +39,7 @@ int scoreTitle(const std::string& titleLower) {
 }
 } // namespace
 
-AutoTraderBot::AutoTraderBot(Broker& broker, MarketData& market)
+AutoTraderBot::AutoTraderBot(BrokerInterface& broker, MarketData& market)
     : broker_(broker), market_(market) {}
 
 void AutoTraderBot::note(const std::string& msg) {

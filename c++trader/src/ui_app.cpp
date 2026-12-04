@@ -47,7 +47,7 @@ double LiveTicker::tick() {
     return price;
 }
 
-UiApp::UiApp(Broker& broker, MarketData& market, AutoTraderBot& bot)
+UiApp::UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot)
     : broker_(broker), market_(market), bot_(bot) {
     bot_.open_symbol_cb = [this](const std::string& sym, bool select) {
         postToMainThread([this, sym, select]() { openSymbol(sym, select); });
