@@ -1,0 +1,121 @@
+#include "test_framework.h"
+#include "../src/core/PersistenceStore.h"
+#include "../src/market/MarketCache.h"
+#include "../src/core/DecisionManager.h"
+#include <cstdio>
+#include <fstream>
+#include <unistd.h>
+
+namespace {
+std::string tempPath() {
+    return "/tmp/cpptrader_test_state_" + std::to_string(::getpid()) + ".json";
+}
+} // namespace
+
+TEST(load_on_missing_file_returns_false_without_throwing) {
+    PersistenceStore store("/tmp/cpptrader_definitely_does_not_exist_12345.json");
+    PaperBroker broker(10000.0);
+    MarketData market;
+    MarketCache cache;
+    DecisionManager decisions(50.0);
+    AutoTraderBot bot(broker, market, cache, decisions);
+    bool loaded = store.load(broker, bot);
+    ASSERT_FALSE(loaded);
+}
+
+TEST(save_then_load_round_trips_account_cash_and_positions) {
+    std::string path = tempPath();
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AutoTraderBot bot(broker, market, cache, decisions);
+
+        broker.submitLimit("AAPL", "BUY", 10, 100.0);
+        broker.process("AAPL", 100.0);
+        store.save(broker, bot);
+    }
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0); // fresh default -- load() should overwrite
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AutoTraderBot bot(broker, market, cache, decisions);
+
+        bool loaded = store.load(broker, bot);
+        ASSERT_TRUE(loaded);
+        ASSERT_NEAR(broker.acct().cash, 10000.0 - 1000.0, 0.001);
+        ASSERT_EQ(broker.position("AAPL").shares, 10);
+    }
+    std::remove(path.c_str());
+}
+
+TEST(save_then_load_round_trips_bot_settings) {
+    std::string path = tempPath();
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AutoTraderBot bot(broker, market, cache, decisions);
+        bot.trade_dollars = 2500.0;
+        bot.panic_loss_pct = -12.5;
+        bot.max_positions = 7;
+        store.save(broker, bot);
+    }
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AutoTraderBot bot(broker, market, cache, decisions);
+        store.load(broker, bot);
+        ASSERT_NEAR(bot.trade_dollars, 2500.0, 0.001);
+        ASSERT_NEAR(bot.panic_loss_pct, -12.5, 0.001);
+        ASSERT_EQ(bot.max_positions, 7);
+    }
+    std::remove(path.c_str());
+}
+
+TEST(save_then_load_round_trips_ga_generation_count) {
+    std::string path = tempPath();
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AutoTraderBot bot(broker, market, cache, decisions);
+        for (int i = 0; i < 30; ++i) bot.tuner.recordTrade(i % 2 == 0 ? 5.0 : -2.0);
+        int gen = bot.tuner.generation();
+        ASSERT_TRUE(gen > 0); // sanity: evolution actually ran in this test
+        store.save(broker, bot);
+
+        PaperBroker broker2(10000.0);
+        AutoTraderBot bot2(broker2, market, cache, decisions);
+        store.load(broker2, bot2);
+        ASSERT_EQ(bot2.tuner.generation(), gen);
+    }
+    std::remove(path.c_str());
+}
+
+TEST(malformed_save_file_throws_instead_of_silently_corrupting_state) {
+    std::string path = tempPath();
+    {
+        std::ofstream out(path);
+        out << "{not valid json";
+    }
+    PersistenceStore store(path);
+    PaperBroker broker(10000.0);
+    MarketData market;
+    MarketCache cache;
+    DecisionManager decisions(50.0);
+    AutoTraderBot bot(broker, market, cache, decisions);
+    ASSERT_THROWS(store.load(broker, bot));
+    std::remove(path.c_str());
+}

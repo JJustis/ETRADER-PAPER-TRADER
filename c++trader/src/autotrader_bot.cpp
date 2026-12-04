@@ -179,9 +179,19 @@ std::vector<double> AutoTraderBot::windowedPrices(const std::string& symbol) {
     return out;
 }
 
+// Minimum fresh-anchored samples required before swing/120s stats are
+// trusted. Used to be 5 regardless of source, back when every 0.5s
+// tick (including unpinned simulated ones) counted — now that
+// recordPrice() only runs on fresh-anchored ticks (real quotes arrive
+// every ~15s), a 5-sample floor meant waiting most of a 5-minute
+// window before the first buy could even be attempted. 3 is still
+// enough for a meaningful min/max/average without that cold-start
+// delay.
+constexpr size_t kMinSwingSamples = 3;
+
 bool AutoTraderBot::swingRange(const std::string& symbol, double& low, double& high) {
     auto window = windowedPrices(symbol);
-    if (window.size() < 5) return false;
+    if (window.size() < kMinSwingSamples) return false;
     auto mm = std::minmax_element(window.begin(), window.end());
     low = *mm.first;
     high = *mm.second;
@@ -190,7 +200,7 @@ bool AutoTraderBot::swingRange(const std::string& symbol, double& low, double& h
 
 bool AutoTraderBot::swingAverage(const std::string& symbol, double& avg) {
     auto window = windowedPrices(symbol);
-    if (window.size() < 5) return false;
+    if (window.size() < kMinSwingSamples) return false;
     double sum = 0;
     for (double p : window) sum += p;
     avg = sum / window.size();
@@ -215,7 +225,7 @@ bool AutoTraderBot::recentRange120s(const std::string& symbol, double& low, doub
     double cutoff = nowTs() - 120.0;
     std::vector<double> recent;
     for (auto& [ts, p] : it->second) if (ts >= cutoff) recent.push_back(p);
-    if (recent.size() < 5) return false;
+    if (recent.size() < kMinSwingSamples) return false;
     auto mm = std::minmax_element(recent.begin(), recent.end());
     low = *mm.first;
     high = *mm.second;

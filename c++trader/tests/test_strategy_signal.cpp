@@ -7,8 +7,12 @@ TEST(confidence_is_zero_for_no_signal) {
 }
 
 TEST(confidence_increases_with_distance) {
-    double near = StrategySignal::confidenceFromInputs(0.5, 0, 0.0, false);
-    double far = StrategySignal::confidenceFromInputs(3.0, 0, 0.0, false);
+    // Small inputs here on purpose -- the multiplier is tuned for
+    // swing-range micro-trading (realistic moves ~0.1-0.4%), so 0.5%+
+    // already saturates the 60-point base ceiling and can't
+    // distinguish "far" from "farther."
+    double near = StrategySignal::confidenceFromInputs(0.05, 0, 0.0, false);
+    double far = StrategySignal::confidenceFromInputs(0.3, 0, 0.0, false);
     ASSERT_TRUE(far > near);
 }
 

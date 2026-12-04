@@ -140,6 +140,34 @@ void GeneticTuner::evolve() {
     best_idx_ = 0; // ranked[0]'s genome is now population_[0]
 }
 
+void GeneticTuner::restore(const std::vector<Genome>& population,
+                           const std::vector<std::vector<double>>& train_fitness,
+                           const std::vector<std::vector<double>>& validation_fitness,
+                           int trade_count, int best_idx, int trades_since_evolve, int generation) {
+    if (static_cast<int>(population.size()) != population_size_) {
+        return; // size mismatch (e.g. app config changed) -- ignore, keep current fresh population
+    }
+    population_ = population;
+    train_fitness_ = train_fitness;
+    validation_fitness_ = validation_fitness;
+    trade_count_ = trade_count;
+    best_idx_ = std::clamp(best_idx, 0, population_size_ - 1);
+    trades_since_evolve_ = trades_since_evolve;
+    generation_ = generation;
+}
+
+void GeneticTuner::reset() {
+    population_.clear();
+    population_.reserve(population_size_);
+    for (int i = 0; i < population_size_; ++i) population_.push_back(randomGenome());
+    train_fitness_.assign(population_size_, {});
+    validation_fitness_.assign(population_size_, {});
+    trade_count_ = 0;
+    best_idx_ = 0;
+    trades_since_evolve_ = 0;
+    generation_ = 0;
+}
+
 std::string GeneticTuner::summary() const {
     const Genome& g = current();
     std::ostringstream ss;

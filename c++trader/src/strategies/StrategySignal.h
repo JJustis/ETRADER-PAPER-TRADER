@@ -51,7 +51,17 @@ struct StrategySignal {
     // final score in a sane 0..100 range regardless of input scale.
     static double confidenceFromInputs(double distance_pct, int sentiment,
                                        double momentum_pct, bool trend_aligned) {
-        double base = std::clamp(std::fabs(distance_pct) * 20.0, 0.0, 60.0);
+        // Multiplier tuned for swing-range micro-trading, where a
+        // "strong" dislocation is ~0.1-0.3% (GA-evolved buffer_pct is
+        // bounded to 0.05%-0.25%, see GeneticTuner.cpp's BUFFER_LO/HI)
+        // — NOT the 1-3%+ moves a multiplier of 20 was calibrated for.
+        // At 20x, a typical 0.15% lowball distance scored ~3 points,
+        // nowhere near DecisionManager's 50-point floor, so signals
+        // were silently resolving to Hold almost every time regardless
+        // of how textbook-correct the dip was. 150x puts a 0.2% move
+        // at base=30 and a 0.4% move at the 60 ceiling, a realistic
+        // range for this strategy's actual price action.
+        double base = std::clamp(std::fabs(distance_pct) * 150.0, 0.0, 60.0);
         double sentiment_bonus = std::clamp(sentiment * 3.0, -15.0, 15.0);
         double momentum_penalty = std::clamp(std::fabs(momentum_pct) * 10.0, 0.0, 20.0);
         double trend_bonus = trend_aligned ? 15.0 : 0.0;

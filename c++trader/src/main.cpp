@@ -12,6 +12,7 @@
 #include "autotrader_bot.h"
 #include "ui/UiApp.h"
 #include "ui/Theme.h"
+#include "core/PersistenceStore.h"
 
 static void glfwErrorCallback(int error, const char* description) {
     std::fprintf(stderr, "GLFW error %d: %s\n", error, description);
@@ -49,12 +50,34 @@ int main() {
     AutoTraderBot bot(broker, market, marketCache, decisions);
     UiApp app(broker, market, bot, marketCache, decisions);
 
+    PersistenceStore store;
+    bool restored = false;
+    try {
+        restored = store.load(broker, bot);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "PersistenceStore::load failed: %s\n", e.what());
+    }
+
     // Open a couple of default symbols so there's something to watch
     // immediately, matching the Python app's default startup symbols.
-    app.openSymbol("AAPL", true);
-    app.openSymbol("MSFT", false);
+    // Only when there's no restored session -- a saved state already
+    // implies the user had specific symbols/positions open, and
+    // forcing AAPL/MSFT back open every launch would be noise once
+    // persistence exists.
+    if (!restored) {
+        app.openSymbol("AAPL", true);
+        app.openSymbol("MSFT", false);
+    } else {
+        for (auto& [sym, pos] : broker.acct().positions) {
+            if (pos.shares > 0) app.openSymbol(sym, false);
+        }
+        if (!broker.acct().positions.empty()) {
+            app.openSymbol(broker.acct().positions.begin()->first, true);
+        }
+    }
 
     auto lastFrame = std::chrono::steady_clock::now();
+    double saveAccum = 0.0;
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
@@ -63,6 +86,15 @@ int main() {
         double dt = std::chrono::duration<double>(now - lastFrame).count();
         lastFrame = now;
         app.tick(dt);
+
+        saveAccum += dt;
+        if (saveAccum >= 30.0) {
+            saveAccum = 0.0;
+            try { store.save(broker, bot); }
+            catch (const std::exception& e) {
+                std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
+            }
+        }
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -79,6 +111,11 @@ int main() {
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
         glfwSwapBuffers(window);
+    }
+
+    try { store.save(broker, bot); }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
     }
 
     ImGui_ImplOpenGL3_Shutdown();

@@ -638,6 +638,17 @@ void UiApp::drawSymbolTab(SymbolState& s) {
 
     ImGui::Separator();
     ImGui::Text("GA: %s", bot_.tuner.summary().c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset GA")) {
+        bot_.tuner.reset();
+        bot_.log.push_front("GA manually reset to a fresh random population");
+        while (bot_.log.size() > 200) bot_.log.pop_back();
+    }
+    Theme::hint("Throws away the evolved population and starts over "
+               "from generation 0 with fresh random genomes \xE2\x80\x94 use "
+               "this if tuning has drifted into a bad local optimum "
+               "(e.g. a buffer/cooldown combo that rarely trades). "
+               "Does not affect open positions or past trade history.");
     ImGui::EndChild();
 
     drawSignalTable(s.symbol);
