@@ -8,6 +8,7 @@
 #include "brokers/PaperBroker.h"
 #include "market/MarketData.h"
 #include "market/MarketCache.h"
+#include "core/DecisionManager.h"
 #include "autotrader_bot.h"
 #include "ui/UiApp.h"
 #include "ui/Theme.h"
@@ -44,7 +45,8 @@ int main() {
     PaperBroker broker(10000.0);
     MarketData market;
     MarketCache marketCache(90.0); // 90s max anchor age before data is stale
-    AutoTraderBot bot(broker, market, marketCache);
+    DecisionManager decisions(50.0); // min confidence floor to act on a signal
+    AutoTraderBot bot(broker, market, marketCache, decisions);
     UiApp app(broker, market, bot, marketCache);
 
     // Open a couple of default symbols so there's something to watch

@@ -4,6 +4,8 @@
 #include "market/MarketCache.h"
 #include "strategies/GeneticTuner.h"
 #include "strategies/Strategy.h"
+#include "strategies/StrategySignal.h"
+#include "core/DecisionManager.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -38,7 +40,7 @@
 class AutoTraderBot : public Strategy {
 public:
     AutoTraderBot(BrokerInterface& broker, MarketData& market,
-                 MarketCache& market_cache);
+                 MarketCache& market_cache, DecisionManager& decisions);
 
     bool enabled = false;
     double trade_dollars = 1000.0;
@@ -91,6 +93,7 @@ private:
     BrokerInterface& broker_;
     MarketData& market_;
     MarketCache& market_cache_;
+    DecisionManager& decisions_;
     std::mutex mu_; // guards shared maps touched by background threads
 
     std::map<std::string, double> last_trade_ts_;
@@ -137,8 +140,14 @@ private:
     void maybeLogStatus(const std::string& symbol, const std::string& msg);
     void trackFills(const std::string& symbol);
 
+    // These build a StrategySignal describing the desired trade and
+    // submit() it to the DecisionManager — they no longer call the
+    // broker themselves. consumeDecision() is what actually places
+    // orders, after decide() has had a chance to weigh this
+    // strategy's signal against any others registered for the symbol.
     void buyLow(const std::string& symbol, double live_price, double swing_avg, int sentiment);
     void sellHigh(const std::string& symbol, Position pos, double swing_high);
     void sellAll(const std::string& symbol, double price, Position pos, const std::string& reason);
+    void consumeDecision(const std::string& symbol);
     bool standingAutobotOrder(const std::string& symbol, const std::string& side, Order*& out);
 };

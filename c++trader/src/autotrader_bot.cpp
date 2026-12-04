@@ -41,8 +41,9 @@ int scoreTitle(const std::string& titleLower) {
 } // namespace
 
 AutoTraderBot::AutoTraderBot(BrokerInterface& broker, MarketData& market,
-                            MarketCache& market_cache)
-    : broker_(broker), market_(market), market_cache_(market_cache) {}
+                            MarketCache& market_cache, DecisionManager& decisions)
+    : broker_(broker), market_(market), market_cache_(market_cache),
+      decisions_(decisions) {}
 
 void AutoTraderBot::note(const std::string& msg) {
     std::string stamped = hhmmss() + "  " + msg;
@@ -388,20 +389,30 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
     if (standingAutobotOrder(symbol, "BUY", existing)) {
         double drift = std::abs(cap - existing->limit_price) / existing->limit_price;
         if (drift < 0.005) return;
-        broker_.cancel(existing->id);
     }
 
-    try {
-        broker_.submitLimit(symbol, "BUY", shares, cap, "", "autobot (lowball)");
-        markTraded(symbol);
-        char buf[200];
-        std::snprintf(buf, sizeof(buf),
-            "BUY  %d %s limit @ $%.2f (5min avg $%.2f, sentiment %+d)",
-            shares, symbol.c_str(), cap, swing_avg, sentiment);
-        note(buf);
-    } catch (const std::exception& e) {
-        note("BUY failed " + symbol + ": " + e.what());
-    }
+    // Strategy-level checks passed — emit the signal for the
+    // DecisionManager to weigh (today: the only strategy registered,
+    // so it passes through, but the seam is real) rather than placing
+    // the order directly.
+    double distance_pct = (swing_avg - cap) / swing_avg * 100.0;
+    double momentum = recentMomentumPct(symbol);
+    std::string weekly = weeklyTrendFor(symbol);
+
+    StrategySignal sig;
+    sig.strategy_name = name();
+    sig.symbol = symbol;
+    sig.action = SignalAction::Buy;
+    sig.target_price = cap;
+    sig.shares = shares;
+    sig.confidence = StrategySignal::confidenceFromInputs(
+        distance_pct, sentiment, momentum, weekly == "up");
+    char reasonBuf[200];
+    std::snprintf(reasonBuf, sizeof(reasonBuf),
+        "lowball @ $%.2f (5min avg $%.2f, sentiment %+d)",
+        cap, swing_avg, sentiment);
+    sig.reason = reasonBuf;
+    decisions_.submit(sig);
 }
 
 void AutoTraderBot::sellHigh(const std::string& symbol, Position pos, double swing_high) {
@@ -412,19 +423,57 @@ void AutoTraderBot::sellHigh(const std::string& symbol, Position pos, double swi
     if (standingAutobotOrder(symbol, "SELL", existing)) {
         double drift = std::abs(target - existing->limit_price) / existing->limit_price;
         if (drift < 0.005) return;
+    }
+
+    double distance_pct = (target - pos.avg_price) / pos.avg_price * 100.0;
+    int sentiment;
+    { std::lock_guard<std::mutex> lk(mu_); sentiment = sentiment_score_[symbol]; }
+    double momentum = recentMomentumPct(symbol);
+    std::string weekly = weeklyTrendFor(symbol);
+
+    StrategySignal sig;
+    sig.strategy_name = name();
+    sig.symbol = symbol;
+    sig.action = SignalAction::Sell;
+    sig.target_price = target;
+    sig.shares = pos.shares;
+    sig.confidence = StrategySignal::confidenceFromInputs(
+        distance_pct, sentiment, momentum, weekly == "down");
+    char reasonBuf[160];
+    std::snprintf(reasonBuf, sizeof(reasonBuf),
+        "highball @ $%.2f (swing high $%.2f)", target, swing_high);
+    sig.reason = reasonBuf;
+    decisions_.submit(sig);
+}
+
+void AutoTraderBot::consumeDecision(const std::string& symbol) {
+    StrategySignal decision = decisions_.decide(symbol);
+    if (decision.action == SignalAction::Hold) return;
+
+    const char* side = decision.action == SignalAction::Buy ? "BUY" : "SELL";
+    const char* noteTag = decision.action == SignalAction::Buy
+        ? "autobot (lowball)" : "autobot (highball)";
+
+    Order* existing = nullptr;
+    if (standingAutobotOrder(symbol, side, existing)) {
+        double drift = std::abs(decision.target_price - existing->limit_price) /
+                      existing->limit_price;
+        if (drift < 0.005) return; // close enough, don't re-place
         broker_.cancel(existing->id);
     }
 
     try {
-        broker_.submitLimit(symbol, "SELL", pos.shares, target, "", "autobot (highball)");
+        broker_.submitLimit(symbol, side, decision.shares, decision.target_price,
+                           "", noteTag);
         markTraded(symbol);
-        char buf[160];
+        char buf[256];
         std::snprintf(buf, sizeof(buf),
-            "SELL %d %s limit @ $%.2f (swing high $%.2f)",
-            pos.shares, symbol.c_str(), target, swing_high);
+            "%s %d %s limit @ $%.2f (confidence %.0f) \xE2\x80\x94 %s",
+            side, decision.shares, symbol.c_str(), decision.target_price,
+            decision.confidence, decision.reason.c_str());
         note(buf);
     } catch (const std::exception& e) {
-        note("SELL failed " + symbol + ": " + e.what());
+        note(std::string(side) + " failed " + symbol + ": " + e.what());
     }
 }
 
@@ -588,6 +637,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         }
         if (haveHigh) {
             sellHigh(symbol, pos, swingHigh);
+            consumeDecision(symbol);
         } else {
             maybeLogStatus(symbol, "holding, not enough swing history for a sell target yet");
         }
@@ -606,6 +656,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         RiskManager::hasPositionCapacity(openPositionCount(), max_positions) &&
         haveAvg && momentumOk && weeklyOk) {
         buyLow(symbol, live_price, swingAvg, sentiment);
+        consumeDecision(symbol);
     } else {
         std::ostringstream reasons;
         bool first = true;

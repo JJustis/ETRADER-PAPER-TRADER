@@ -53,6 +53,8 @@ add_executable(cpptrader_tests
     tests/test_genetic_tuner.cpp
     tests/test_risk_manager.cpp
     tests/test_market_cache.cpp
+    tests/test_strategy_signal.cpp
+    tests/test_decision_manager.cpp
     src/brokers/PaperBroker.cpp
     src/strategies/GeneticTuner.cpp
 )
