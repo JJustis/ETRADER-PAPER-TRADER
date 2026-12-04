@@ -319,10 +319,12 @@ void AutoTraderBot::trackFills(const std::string& symbol) {
     if (pos.shares > 0 && !wasOpen) {
         std::lock_guard<std::mutex> lk(mu_);
         open_trade_ts_[symbol] = nowTs();
+        open_trade_peak_[symbol] = pos.avg_price;
     } else if (pos.shares == 0 && wasOpen) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             open_trade_ts_.erase(symbol);
+            open_trade_peak_.erase(symbol);
         }
         Order* lastSell = nullptr;
         for (auto& o : broker_.acct().orders) {
@@ -347,11 +349,18 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
     cap = std::round(cap * 100.0) / 100.0;
 
     double low120, high120;
-    if (recentRange120s(symbol, low120, high120) && cap < low120) {
+    // cap is derived from the 5-min average, low120 from the 120s
+    // minimum — different statistics, so cap can land a few cents
+    // below low120 purely from averaging lag even when the price is
+    // genuinely reachable. A small tolerance (0.1%) absorbs that
+    // without losing the "don't rest an order nowhere near reality"
+    // guard against a truly unreachable target.
+    if (recentRange120s(symbol, low120, high120) &&
+        cap < low120 * (1.0 - 0.001)) {
         char buf[200];
         std::snprintf(buf, sizeof(buf),
-            "skipping buy: computed cap $%.2f is below the last 120s low "
-            "$%.2f \xE2\x80\x94 unreachable, not a real dip", cap, low120);
+            "skipping buy: computed cap $%.2f is well below the last 120s "
+            "low $%.2f \xE2\x80\x94 unreachable, not a real dip", cap, low120);
         maybeLogStatus(symbol, buf);
         return;
     }
@@ -433,6 +442,31 @@ void AutoTraderBot::sellAll(const std::string& symbol, double price, Position po
     }
 }
 
+AutoTraderBot::Snapshot AutoTraderBot::snapshot(const std::string& symbol) {
+    Snapshot snap;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto sIt = sentiment_score_.find(symbol);
+        if (sIt != sentiment_score_.end()) snap.sentiment = sIt->second;
+        auto hIt = sentiment_headline_.find(symbol);
+        if (hIt != sentiment_headline_.end()) snap.sentiment_headline = hIt->second;
+        auto wIt = weekly_trend_.find(symbol);
+        if (wIt != weekly_trend_.end()) snap.weekly_trend = wIt->second;
+        auto tIt = open_trade_ts_.find(symbol);
+        if (tIt != open_trade_ts_.end()) {
+            snap.holding = true;
+            snap.trade_age_sec = nowTs() - tIt->second;
+        }
+        auto pIt = open_trade_peak_.find(symbol);
+        if (pIt != open_trade_peak_.end()) snap.trade_peak = pIt->second;
+    }
+    snap.has_swing = swingRange(symbol, snap.swing_low, snap.swing_high);
+    double avg;
+    if (swingAverage(symbol, avg)) snap.swing_avg = avg;
+    snap.on_cooldown = onCooldown(symbol);
+    return snap;
+}
+
 void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!enabled || live_price <= 0) return;
     recordPrice(symbol, live_price);
@@ -452,7 +486,13 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (pos.shares > 0) {
         double unrealized = (live_price - pos.avg_price) * pos.shares;
         double tradeOpenedTs;
-        { std::lock_guard<std::mutex> lk(mu_); tradeOpenedTs = open_trade_ts_.count(symbol) ? open_trade_ts_[symbol] : nowTs(); }
+        double peak;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tradeOpenedTs = open_trade_ts_.count(symbol) ? open_trade_ts_[symbol] : nowTs();
+            peak = std::max(open_trade_peak_[symbol], live_price);
+            open_trade_peak_[symbol] = peak;
+        }
         double tradeAge = nowTs() - tradeOpenedTs;
         bool tooYoung = tradeAge < min_loss_exit_age_sec;
 
@@ -463,8 +503,25 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         }
         double pct = (live_price - pos.avg_price) / pos.avg_price * 100.0;
 
+        // Hard circuit-breaker: sells immediately regardless of
+        // position age, overriding the 300s patience rule below. This
+        // is the fast "stop the bleeding" exit; the 300s rule is for
+        // smaller losses that haven't crossed this line yet.
+        if (pct <= panic_loss_pct || unrealized <= panic_loss_dollars) {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "panic sell %+.2f%% (%+.2f)",
+                         pct, unrealized);
+            sellAll(symbol, live_price, pos, buf);
+            return;
+        }
+
         // Never exit at a loss until the trade has had a real chance
-        // to work out; forced through once stale (the 300s rule).
+        // to work out. Once stale (300s rule), don't dump at whatever
+        // the live price happens to be — rest a limit sell at the
+        // highest price this position has actually seen since it was
+        // opened, so a bad moment doesn't lock in the worst possible
+        // exit. Falls back to the live price only if the peak itself
+        // would still be a loss (nothing better to wait for).
         if (pct < 0) {
             if (tooYoung) {
                 char buf[160];
@@ -472,6 +529,35 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
                     "holding a %+.2f%% loss \xE2\x80\x94 too young to exit "
                     "(%.0fs/%.0fs), waiting for profit or the 300s force-exit window",
                     pct, tradeAge, min_loss_exit_age_sec);
+                maybeLogStatus(symbol, buf);
+            } else if (peak > pos.avg_price) {
+                // Target the peak itself (not peak minus the usual
+                // sell buffer) so the order stays above avg_price —
+                // sellHigh()'s buffer math could otherwise push the
+                // target back under cost and silently no-op.
+                double target = std::round(peak * 100.0) / 100.0;
+                Order* existing = nullptr;
+                bool needsNew = true;
+                if (standingAutobotOrder(symbol, "SELL", existing)) {
+                    double drift = std::abs(target - existing->limit_price) /
+                                  existing->limit_price;
+                    needsNew = drift >= 0.005;
+                    if (needsNew) broker_.cancel(existing->id);
+                }
+                if (needsNew) {
+                    try {
+                        broker_.submitLimit(symbol, "SELL", pos.shares, target,
+                                           "", "autobot (300s stale, peak exit)");
+                        markTraded(symbol);
+                    } catch (const std::exception& e) {
+                        note("SELL failed " + symbol + ": " + e.what());
+                    }
+                }
+                char buf[180];
+                std::snprintf(buf, sizeof(buf),
+                    "300s stale at %+.2f%% \xE2\x80\x94 resting sell at best "
+                    "price seen ($%.2f) instead of dumping at live ($%.2f)",
+                    pct, peak, live_price);
                 maybeLogStatus(symbol, buf);
             } else {
                 char buf[32]; std::snprintf(buf, sizeof(buf), "300s force-exit at %+.2f%%", pct);

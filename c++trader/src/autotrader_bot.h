@@ -39,6 +39,8 @@ public:
     double aggressiveness = 0.3;
     double profit_lock_dollars = 5.0;
     double min_loss_exit_age_sec = 300.0;
+    double panic_loss_pct = -5.0;     // sell immediately if unrealized % loss crosses this
+    double panic_loss_dollars = -50.0; // sell immediately if unrealized $ loss crosses this
 
     std::deque<std::string> log; // newest first, capped
     std::function<void()> on_update;
@@ -51,7 +53,21 @@ public:
     void evaluate(const std::string& symbol, double live_price);
     void maybeDiscover();
 
-    std::map<std::string, int> sentimentScores() const { return sentiment_score_; }
+    // Everything the UI needs to show live strategy state for one
+    // symbol's tab — a single locked snapshot instead of several
+    // separate (previously unlocked, racy) accessors.
+    struct Snapshot {
+        int sentiment = 0;
+        std::string sentiment_headline;
+        bool has_swing = false;
+        double swing_low = 0, swing_high = 0, swing_avg = 0;
+        std::string weekly_trend; // "" = unknown yet
+        bool holding = false;
+        double trade_age_sec = 0;
+        double trade_peak = 0;
+        bool on_cooldown = false;
+    };
+    Snapshot snapshot(const std::string& symbol);
 
 private:
     Broker& broker_;
@@ -65,6 +81,7 @@ private:
     std::map<std::string, std::set<std::string>> seen_headlines_;
     std::map<std::string, std::deque<std::pair<double,double>>> price_history_; // ts, price
     std::map<std::string, double> open_trade_ts_;
+    std::map<std::string, double> open_trade_peak_; // highest price seen while holding
     std::map<std::string, std::string> weekly_trend_; // "up"|"down"|"flat"
     std::map<std::string, double> weekly_trend_ts_;
     std::set<std::string> weekly_fetching_;

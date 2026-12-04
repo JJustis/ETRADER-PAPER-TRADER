@@ -1,5 +1,6 @@
 #include "ui_app.h"
 #include "imgui.h"
+#include "theme.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -145,7 +146,7 @@ void UiApp::draw() {
                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                  ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-    ImGui::TextColored(ImVec4(0.31f, 0.55f, 1.0f, 1.0f), "C++ TRADER");
+    ImGui::TextColored(Theme::Accent, "C++ TRADER");
     ImGui::SameLine();
     ImGui::TextDisabled("  REAL-TIME SANDBOX  ·  PAPER");
     ImGui::Separator();
@@ -153,10 +154,38 @@ void UiApp::draw() {
     ImGui::SetNextItemWidth(140);
     ImGui::InputTextWithHint("##lookup", "Symbol e.g. AAPL", lookup_buf_,
                              sizeof(lookup_buf_));
+    Theme::hint("Type a ticker symbol and click Open (or press Enter) to "
+               "add a live tab for it.");
     ImGui::SameLine();
-    if (ImGui::Button("Open") && lookup_buf_[0] != '\0') {
+    if (Theme::accentButton("Open") && lookup_buf_[0] != '\0') {
         openSymbol(lookup_buf_, true);
         lookup_buf_[0] = '\0';
+    }
+    Theme::hint("Opens a new tab for this symbol and starts streaming its price.");
+    ImGui::SameLine(0, 24);
+    if (Theme::dangerButton("PANIC CLOSE")) {
+        ImGui::OpenPopup("Confirm panic close");
+    }
+    Theme::hint("Cancels every open order and market-sells every open "
+               "position immediately, then stops the bot. For getting out "
+               "of everything at once.");
+
+    if (ImGui::BeginPopupModal("Confirm panic close", nullptr,
+                              ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Cancel all open orders and market-sell every open");
+        ImGui::Text("position in this PAPER account at the last price?");
+        ImGui::Separator();
+        if (Theme::dangerButton("Yes, panic close", ImVec2(150, 0))) {
+            int n = broker_.panicClose(last_prices_);
+            bot_.enabled = false;
+            ImGui::CloseCurrentPopup();
+            (void)n;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(100, 0))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
     ImGui::Separator();
 
@@ -184,45 +213,80 @@ void UiApp::draw() {
 
 void UiApp::drawBotPanel() {
     ImGui::BeginChild("bot_panel", ImVec2(0, 260), true);
-    ImGui::TextColored(ImVec4(0.31f,0.55f,1.0f,1), "Auto-Trader Bot");
+    ImGui::TextColored(Theme::AccentAlt, "Auto-Trader Bot");
 
-    ImGui::TextColored(bot_.enabled ? ImVec4(0.15f,0.76f,0.5f,1) : ImVec4(0.55f,0.57f,0.65f,1),
+    ImGui::TextColored(bot_.enabled ? Theme::Up : Theme::FgDim,
                        bot_.enabled ? "\xE2\x97\x8F RUNNING" : "\xE2\x97\x8F OFF");
     ImGui::SameLine();
-    if (ImGui::Button(bot_.enabled ? "STOP BOT" : "START BOT")) {
-        bot_.enabled = !bot_.enabled;
-    }
+    bool wasEnabled = bot_.enabled;
+    bool clicked = wasEnabled ? Theme::dangerButton("STOP BOT")
+                              : Theme::buyButton("START BOT");
+    if (clicked) bot_.enabled = !bot_.enabled;
+    Theme::hint(wasEnabled
+        ? "Stops the bot. Open orders stay open; it just won't place new ones."
+        : "Starts the swing-range auto-trader with the settings below.");
+
     ImGui::SameLine(0, 20);
     ImGui::SetNextItemWidth(90);
     ImGui::InputDouble("Trade size $", &bot_.trade_dollars, 0, 0, "%.0f");
+    Theme::hint("Dollar amount to spend per buy. Share count is this "
+               "divided by the limit price.");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(70);
     ImGui::InputDouble("TP %", &bot_.take_profit_pct, 0, 0, "%.1f");
+    Theme::hint("Hard take-profit: sell immediately once a position is up "
+               "this percent, regardless of swing targets.");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(70);
     ImGui::InputDouble("Profit lock $", &bot_.profit_lock_dollars, 0, 0, "%.2f");
+    Theme::hint("Sell immediately once a position's unrealized profit "
+               "reaches this many dollars, ahead of any other sell rule.");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(70);
+    ImGui::InputDouble("Panic %", &bot_.panic_loss_pct, 0, 0, "%.1f");
+    Theme::hint("Hard circuit-breaker: sells immediately, at any position "
+               "age, if unrealized loss crosses this percent. Overrides "
+               "the usual \"never sell at a loss until 300s old\" rule.");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(80);
+    ImGui::InputDouble("Panic $", &bot_.panic_loss_dollars, 0, 0, "%.2f");
+    Theme::hint("Same circuit-breaker, but in dollars \xE2\x80\x94 sells "
+               "immediately if unrealized loss crosses this amount, "
+               "whichever of the two (percent or dollars) triggers first.");
     ImGui::SameLine();
     int maxpos = bot_.max_positions;
     ImGui::SetNextItemWidth(60);
     if (ImGui::InputInt("Max pos", &maxpos)) bot_.max_positions = std::max(1, maxpos);
+    Theme::hint("Maximum number of symbols the bot will hold a position in "
+               "at the same time.");
 
     float aggr = static_cast<float>(bot_.aggressiveness);
     ImGui::SetNextItemWidth(160);
     if (ImGui::SliderFloat("Aggressiveness", &aggr, 0.0f, 1.0f)) {
         bot_.aggressiveness = aggr;
     }
+    Theme::hint("0 = conservative (wider swing buffer, longer cooldown, "
+               "won't buy on negative sentiment). 1 = aggressive (tighter "
+               "buffer, shorter cooldown, tolerates mildly negative "
+               "sentiment). Scales the GA-evolved buffer/cooldown further.");
     ImGui::SameLine();
     bool discover = bot_.auto_discover;
     if (ImGui::Checkbox("Auto-discover", &discover)) bot_.auto_discover = discover;
+    Theme::hint("When on, periodically scans Yahoo's trending tickers, "
+               "scores their headlines, and opens+trades any with clearly "
+               "bullish sentiment.");
 
     ImGui::TextWrapped(
         "Strategy: pure swing-range (last %.0fmin) trading \xE2\x80\x94 rests a BUY "
         "below the 5-min average (skipped if unreachable vs. the last 120s, or "
         "if price is already climbing fast), and once filled, rests a SELL near "
-        "the recent swing high. Never exits at a loss until %.0fs old, then "
-        "force-exits. Profit-locks at $%.2f. Gated by a 20-week trend check and "
-        "Yahoo headline sentiment. GA: %s",
+        "the recent swing high. Never exits at a loss until %.0fs old (then "
+        "exits at the best price seen while holding), except a panic sell at "
+        "%.1f%% / $%.2f loss which overrides that at any age. Profit-locks at "
+        "$%.2f. Gated by a 20-week trend check and Yahoo headline sentiment. "
+        "GA: %s",
         bot_.swing_window_sec / 60.0, bot_.min_loss_exit_age_sec,
+        bot_.panic_loss_pct, bot_.panic_loss_dollars,
         bot_.profit_lock_dollars, bot_.tuner.summary().c_str());
 
     ImGui::Separator();
@@ -292,7 +356,7 @@ void UiApp::drawDashboard() {
             ImGui::TableNextColumn(); ImGui::Text("%.2f", last);
             ImGui::TableNextColumn();
             double u = (last - pos.avg_price) * pos.shares;
-            ImGui::TextColored(u >= 0 ? ImVec4(0.15f,0.76f,0.5f,1) : ImVec4(1,0.36f,0.42f,1),
+            ImGui::TextColored(u >= 0 ? Theme::Up : Theme::Down,
                                "%+.2f", u);
         }
         ImGui::EndTable();
@@ -367,11 +431,64 @@ void UiApp::drawHistoryChart(const std::vector<Bar>& bars, const char* label, fl
 void UiApp::drawSymbolTab(SymbolState& s) {
     ImGui::Text("%s", s.symbol.c_str());
     ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.15f,0.76f,0.5f,1), "$%.2f", s.ticker.price);
+    ImGui::TextColored(Theme::Up, "$%.2f", s.ticker.price);
     ImGui::SameLine();
     double chg = s.ticker.changeVal(), pct = s.ticker.pct();
-    ImGui::TextColored(chg >= 0 ? ImVec4(0.15f,0.76f,0.5f,1) : ImVec4(1,0.36f,0.42f,1),
+    ImGui::TextColored(chg >= 0 ? Theme::Up : Theme::Down,
                        "%+.2f (%+.2f%%)", chg, pct);
+
+    // Live strategy/account panel: what the bot currently sees for
+    // this symbol and what it's actually holding, refreshed every
+    // frame — not just on the Dashboard tab.
+    ImGui::BeginChild("live_stats", ImVec2(0, 150), true);
+    AutoTraderBot::Snapshot snap = bot_.snapshot(s.symbol);
+    Position pos = broker_.position(s.symbol);
+
+    if (pos.shares > 0) {
+        double mv = pos.shares * s.ticker.price;
+        double unreal = (s.ticker.price - pos.avg_price) * pos.shares;
+        double unrealPct = pos.avg_price != 0
+            ? (s.ticker.price - pos.avg_price) / pos.avg_price * 100.0 : 0.0;
+        ImGui::Text("Position: %d sh @ $%.2f avg  (mkt value $%.2f)",
+                   pos.shares, pos.avg_price, mv);
+        ImGui::SameLine();
+        ImGui::TextColored(unreal >= 0 ? Theme::Up : Theme::Down,
+                           "  unrealized %+.2f (%+.2f%%)", unreal, unrealPct);
+        if (snap.holding) {
+            ImGui::Text("Held %.0fs  |  peak seen while holding: $%.2f  |  "
+                       "profit-lock at: $%.2f unrealized",
+                       snap.trade_age_sec, snap.trade_peak, bot_.profit_lock_dollars);
+            double toProfitLock = bot_.profit_lock_dollars - unreal;
+            if (toProfitLock > 0 && pos.shares > 0) {
+                double priceNeeded = pos.avg_price + bot_.profit_lock_dollars / pos.shares;
+                ImGui::Text("Projected: needs $%.2f (+%.2f%% from here) to hit "
+                           "profit-lock", priceNeeded,
+                           (priceNeeded - s.ticker.price) / s.ticker.price * 100.0);
+            }
+        }
+    } else {
+        ImGui::TextDisabled("No position in %s.", s.symbol.c_str());
+    }
+
+    ImGui::Separator();
+    if (snap.has_swing) {
+        ImGui::Text("Swing (5min): low $%.2f  avg $%.2f  high $%.2f",
+                   snap.swing_low, snap.swing_avg, snap.swing_high);
+    } else {
+        ImGui::TextDisabled("Swing range: building history...");
+    }
+    ImGui::Text("Sentiment: %+d%s", snap.sentiment,
+               snap.weekly_trend.empty() ? "" :
+               (std::string("   |   20wk trend: ") + snap.weekly_trend).c_str());
+    if (!snap.sentiment_headline.empty()) {
+        ImGui::TextDisabled("  \"%s\"", snap.sentiment_headline.c_str());
+    }
+    ImGui::Text("Bot: %s%s", bot_.enabled ? "running" : "stopped",
+               snap.on_cooldown ? "  (cooldown active)" : "");
+
+    ImGui::Separator();
+    ImGui::Text("GA: %s", bot_.tuner.summary().c_str());
+    ImGui::EndChild();
 
     drawPriceChart(s, 300);
 
@@ -382,8 +499,11 @@ void UiApp::drawSymbolTab(SymbolState& s) {
     ImGui::SameLine();
     ImGui::SetNextItemWidth(80);
     ImGui::InputTextWithHint("Limit $", "price", priceBuf, sizeof(priceBuf));
+    Theme::hint("Manual order entry: only fills once the live price "
+               "crosses this limit (buys fill at or below it, sells at "
+               "or above it) \xE2\x80\x94 separate from whatever the bot is doing.");
     ImGui::SameLine();
-    if (ImGui::Button("BUY LIMIT")) {
+    if (Theme::buyButton("BUY LIMIT")) {
         try {
             int shares = std::atoi(shareBuf);
             double price = std::atof(priceBuf);
@@ -391,7 +511,7 @@ void UiApp::drawSymbolTab(SymbolState& s) {
         } catch (...) {}
     }
     ImGui::SameLine();
-    if (ImGui::Button("SELL LIMIT")) {
+    if (Theme::sellButton("SELL LIMIT")) {
         try {
             int shares = std::atoi(shareBuf);
             double price = std::atof(priceBuf);

@@ -955,7 +955,7 @@ class AutoTraderBot:
                  auto_discover=True, discover_sec=120,
                  discover_min_sentiment=2, swing_window_sec=300,
                  aggressiveness=0.3, profit_lock_dollars=5.0,
-                 momentum_guard_pct=0.15):
+                 momentum_guard_pct=0.15, panic_loss_dollars=-50.0):
         self.app = app
         self.broker = app.broker
         self.enabled = False
@@ -974,6 +974,7 @@ class AutoTraderBot:
         self.aggressiveness = max(0.0, min(1.0, aggressiveness))
         self.profit_lock_dollars = profit_lock_dollars
         self.momentum_guard_pct = momentum_guard_pct
+        self.panic_loss_dollars = panic_loss_dollars
         self.tuner = GeneticTuner()
         # Caps how many background fetches (research/weekly-trend) can
         # run at once, so opening many symbols at startup doesn't fire
@@ -982,6 +983,7 @@ class AutoTraderBot:
         self._fetch_slots = threading.BoundedSemaphore(3)
         self._open_trade_genome = {}  # symbol -> genome used for its buy
         self._open_trade_ts = {}      # symbol -> time the position was opened
+        self._open_trade_peak = {}    # symbol -> highest price seen while holding
         self.min_loss_exit_age_sec = 300
         self._weekly_trend = {}       # symbol -> ('up'|'down'|'flat', ts)
         self._weekly_fetching = set()
@@ -1056,8 +1058,10 @@ class AutoTraderBot:
         if pos.shares > 0 and not was_open:
             self._open_trade_genome[symbol] = dict(self.tuner.current())
             self._open_trade_ts[symbol] = time.time()
+            self._open_trade_peak[symbol] = pos.avg_price
         elif pos.shares == 0 and was_open:
             del self._open_trade_ts[symbol]
+            self._open_trade_peak.pop(symbol, None)
             self._open_trade_genome.pop(symbol, None)
             recent_sells = [
                 o for o in self.broker.acct.orders
@@ -1380,6 +1384,9 @@ class AutoTraderBot:
             trade_age = time.time() - self._open_trade_ts.get(symbol,
                                                                time.time())
             trade_too_young = trade_age < self.min_loss_exit_age_sec
+            peak = max(self._open_trade_peak.get(symbol, pos.avg_price),
+                      live_price)
+            self._open_trade_peak[symbol] = peak
 
             if unrealized >= self.profit_lock_dollars:
                 self._sell_all(symbol, live_price, pos,
@@ -1387,9 +1394,23 @@ class AutoTraderBot:
                 return
             pct = (live_price - pos.avg_price) / pos.avg_price * 100
 
+            # Hard circuit-breaker: sells immediately regardless of
+            # position age, overriding the 300s patience rule below.
+            # Fast "stop the bleeding" exit; the 300s rule is for
+            # smaller losses that haven't crossed this line yet.
+            if pct <= self.stop_loss_pct or unrealized <= self.panic_loss_dollars:
+                self._sell_all(symbol, live_price, pos,
+                              reason=f"panic sell {pct:+.2f}% "
+                                     f"({unrealized:+,.2f})")
+                return
+
             # Never exit at a loss until the trade has had a real
-            # chance to work out (min_loss_exit_age_sec); forced
-            # through once it's stale, overriding stop-loss entirely.
+            # chance to work out (min_loss_exit_age_sec). Once stale,
+            # don't dump at whatever the live price happens to be —
+            # rest a limit sell at the highest price this position has
+            # actually seen since it opened, so a bad moment doesn't
+            # lock in the worst possible exit. Falls back to an
+            # immediate sell only if even the peak is still a loss.
             if pct < 0:
                 if trade_too_young:
                     self._maybe_log_status(
@@ -1398,6 +1419,13 @@ class AutoTraderBot:
                                 f"{self.min_loss_exit_age_sec}s), "
                                 "waiting for profit or the 300s "
                                 "force-exit window")
+                elif peak > pos.avg_price:
+                    self._sell_at_peak(symbol, pos, peak)
+                    self._maybe_log_status(
+                        symbol, f"300s stale at {pct:+.2f}% — resting "
+                                f"sell at best price seen (${peak:.2f}) "
+                                f"instead of dumping at live "
+                                f"(${live_price:.2f})")
                 else:
                     self._sell_all(symbol, live_price, pos,
                                   reason=f"300s force-exit at "
@@ -1466,11 +1494,17 @@ class AutoTraderBot:
         fresh one every tick."""
         cap = round(swing_avg * (1.0 - self._swing_buffer_pct()), 2)
 
+        # cap is derived from the 5-min average, low_120s from the
+        # 120s minimum — different statistics, so cap can land a few
+        # cents below low_120s purely from averaging lag even when the
+        # price is genuinely reachable. A small tolerance (0.1%)
+        # absorbs that without losing the "don't rest an order nowhere
+        # near reality" guard against a truly unreachable target.
         low_120s, high_120s = self._recent_range_120s(symbol)
-        if low_120s is not None and cap < low_120s:
+        if low_120s is not None and cap < low_120s * (1.0 - 0.001):
             self._maybe_log_status(
                 symbol, f"skipping buy: computed cap ${cap:.2f} is "
-                        f"below the last 120s low ${low_120s:.2f} — "
+                        f"well below the last 120s low ${low_120s:.2f} — "
                         "unreachable, not a real dip")
             return
 
@@ -1530,6 +1564,25 @@ class AutoTraderBot:
             self._mark_traded(symbol)
             self._note(f"SELL {pos.shares} {symbol} limit @ "
                       f"${target:.2f} (swing high ${swing_high:.2f})")
+        except ValueError as e:
+            self._note(f"SELL failed {symbol}: {e}")
+
+    def _sell_at_peak(self, symbol, pos, peak):
+        """Rests a limit sell at the highest price this position has
+        actually seen since it opened — used by the 300s stale-loss
+        rule instead of _sell_high, whose buffer math could push the
+        target back under cost and silently no-op."""
+        target = round(peak, 2)
+        existing = self._standing_autobot_order(symbol, "SELL")
+        if existing is not None:
+            drift = abs(target - existing.limit_price) / existing.limit_price
+            if drift < 0.005:
+                return
+            self.broker.cancel(existing.id)
+        try:
+            self.broker.submit_limit(symbol, "SELL", pos.shares, target,
+                                     note="autobot (300s stale, peak exit)")
+            self._mark_traded(symbol)
         except ValueError as e:
             self._note(f"SELL failed {symbol}: {e}")
 
