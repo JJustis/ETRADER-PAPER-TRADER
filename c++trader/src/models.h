@@ -19,6 +19,7 @@ struct Order {
     std::string status = "OPEN"; // OPEN | FILLED | CANCELLED | REJECTED | PENDING_PARENT
     double filled_price = 0.0;
     std::string filled_at;
+    double filled_ts = 0.0; // unix seconds, for chart marker placement
     double pnl = 0.0;
     std::string account = "default";
     std::string parent_id;

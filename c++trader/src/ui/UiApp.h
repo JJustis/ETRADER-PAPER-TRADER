@@ -30,6 +30,11 @@ struct SymbolState {
     std::string symbol;
     LiveTicker ticker;
     std::deque<double> prices; // capped, for chart + bot SMA/avg input
+    std::deque<double> price_timestamps; // parallel to prices, unix seconds —
+                                          // lets the chart place trade markers
+                                          // at the right x position by matching
+                                          // an order's filled_ts to the nearest
+                                          // tick instead of guessing by index
     double last_price = 0;
     bool has_quote = false;
     std::vector<NewsItem> news;

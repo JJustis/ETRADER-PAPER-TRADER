@@ -2,6 +2,7 @@
 #include "imgui.h"
 #include "Theme.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <thread>
@@ -93,6 +94,19 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
                 s.ticker.setAnchor(q.price, q.change);
                 if (q.has_history) {
                     s.prices.assign(q.history.begin(), q.history.end());
+                    // history[] has no per-point timestamp (only bars[]
+                    // does, and it's a different length/cadence) — space
+                    // these back from now at the live-tick interval so
+                    // price_timestamps stays index-aligned with prices.
+                    // Only the live tail matters for marker placement;
+                    // this backfill just keeps array sizes in sync.
+                    s.price_timestamps.clear();
+                    double now = std::chrono::duration<double>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    for (size_t i = 0; i < s.prices.size(); ++i) {
+                        s.price_timestamps.push_back(
+                            now - (s.prices.size() - 1 - i) * 0.3);
+                    }
                 }
             });
         } catch (...) {
@@ -114,7 +128,10 @@ void UiApp::tick(double dt) {
             last_prices_[sym] = px;
             market_cache_.updateCurrentPrice(sym, px, DataSource::Simulated);
             s.prices.push_back(px);
+            s.price_timestamps.push_back(std::chrono::duration<double>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
             while (s.prices.size() > 600) s.prices.pop_front();
+            while (s.price_timestamps.size() > 600) s.price_timestamps.pop_front();
             broker_.process(sym, px);
         }
     }
@@ -417,6 +434,43 @@ void UiApp::drawPriceChart(const SymbolState& s, float height) {
         float y = origin.y + size.y - (float)((o.limit_price - lo) / (hi - lo)) * size.y;
         ImU32 col = o.side == "BUY" ? IM_COL32(38, 194, 129, 180) : IM_COL32(255, 92, 108, 180);
         dl->AddLine(ImVec2(origin.x, y), ImVec2(origin.x + size.x, y), col, 1.0f);
+    }
+
+    // Trade markers: a small triangle at the point on the chart where
+    // each fill actually happened — placed by matching the order's
+    // fill timestamp to the nearest sample in price_timestamps, not
+    // just drawn at the current edge of the chart. Up-pointing/green
+    // for buys, down-pointing/red for sells, so the live history of
+    // what the bot (or you) actually did is visible directly on the
+    // ticker, not just in the orders table below it.
+    if (!s.price_timestamps.empty()) {
+        for (auto& o : broker_.acct().orders) {
+            if (o.symbol != s.symbol || o.status != "FILLED") continue;
+            if (o.filled_ts < s.price_timestamps.front()) continue; // scrolled off
+
+            size_t bestIdx = 0;
+            double bestDiff = std::fabs(s.price_timestamps[0] - o.filled_ts);
+            for (size_t i = 1; i < s.price_timestamps.size(); ++i) {
+                double diff = std::fabs(s.price_timestamps[i] - o.filled_ts);
+                if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+            }
+
+            ImVec2 p = mapPoint(bestIdx, o.filled_price);
+            bool isBuy = o.side == "BUY";
+            ImU32 col = isBuy ? IM_COL32(38, 194, 129, 255) : IM_COL32(255, 92, 108, 255);
+            float r = 5.0f;
+            if (isBuy) {
+                // upward triangle
+                dl->AddTriangleFilled(ImVec2(p.x, p.y - r),
+                                      ImVec2(p.x - r, p.y + r),
+                                      ImVec2(p.x + r, p.y + r), col);
+            } else {
+                // downward triangle
+                dl->AddTriangleFilled(ImVec2(p.x, p.y + r),
+                                      ImVec2(p.x - r, p.y - r),
+                                      ImVec2(p.x + r, p.y - r), col);
+            }
+        }
     }
 }
 

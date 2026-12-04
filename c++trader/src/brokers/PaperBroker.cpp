@@ -245,7 +245,7 @@ bool PaperBroker::process(const std::string& symbol, double price) {
 
         order.status = "FILLED";
         order.filled_price = fill_price;
-        order.filled_at = hhmmss();
+        order.filled_at = hhmmss(); order.filled_ts = nowTs();
         a.total_fills += 1;
         changed = true;
     }
@@ -277,7 +277,7 @@ int PaperBroker::panicClose(const std::map<std::string, double>& prices, bool ca
         order.created_ts = nowTs();
         order.status = "FILLED";
         order.filled_price = px;
-        order.filled_at = hhmmss();
+        order.filled_at = hhmmss(); order.filled_ts = nowTs();
         order.pnl = pnl;
         order.account = current_;
         order.note = "PANIC CLOSE";
