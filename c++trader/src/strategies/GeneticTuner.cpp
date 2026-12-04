@@ -1,4 +1,4 @@
-#include "genetic_tuner.h"
+#include "GeneticTuner.h"
 #include <algorithm>
 #include <numeric>
 #include <random>

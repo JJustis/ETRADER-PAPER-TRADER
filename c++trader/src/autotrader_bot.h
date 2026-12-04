@@ -1,7 +1,7 @@
 #pragma once
 #include "brokers/BrokerInterface.h"
-#include "market_data.h"
-#include "genetic_tuner.h"
+#include "market/MarketData.h"
+#include "strategies/GeneticTuner.h"
 #include <deque>
 #include <map>
 #include <set>

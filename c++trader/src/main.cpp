@@ -6,10 +6,10 @@
 #include <cstdio>
 
 #include "brokers/PaperBroker.h"
-#include "market_data.h"
+#include "market/MarketData.h"
 #include "autotrader_bot.h"
-#include "ui_app.h"
-#include "theme.h"
+#include "ui/UiApp.h"
+#include "ui/Theme.h"
 
 static void glfwErrorCallback(int error, const char* description) {
     std::fprintf(stderr, "GLFW error %d: %s\n", error, description);

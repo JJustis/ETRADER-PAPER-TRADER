@@ -1,6 +1,6 @@
-#include "ui_app.h"
+#include "UiApp.h"
 #include "imgui.h"
-#include "theme.h"
+#include "Theme.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
