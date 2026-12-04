@@ -227,49 +227,63 @@ void UiApp::drawBotPanel() {
         : "Starts the swing-range auto-trader with the settings below.");
 
     ImGui::SameLine(0, 20);
-    ImGui::SetNextItemWidth(90);
-    ImGui::InputDouble("Trade size $", &bot_.trade_dollars, 0, 0, "%.0f");
+
+    auto labeledField = [](const char* label, const char* fieldId,
+                           double* value, float width, const char* fmt) {
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(width);
+        ImGui::InputDouble(fieldId, value, 0, 0, fmt);
+    };
+
+    labeledField("Trade size $", "##tradesize", &bot_.trade_dollars, 90, "%.0f");
     Theme::hint("Dollar amount to spend per buy. Share count is this "
                "divided by the limit price.");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(70);
-    ImGui::InputDouble("TP %", &bot_.take_profit_pct, 0, 0, "%.1f");
+    ImGui::SameLine(0, 16);
+    labeledField("TP %", "##tp", &bot_.take_profit_pct, 60, "%.1f");
     Theme::hint("Hard take-profit: sell immediately once a position is up "
                "this percent, regardless of swing targets.");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(70);
-    ImGui::InputDouble("Profit lock $", &bot_.profit_lock_dollars, 0, 0, "%.2f");
+    ImGui::SameLine(0, 16);
+    labeledField("Profit lock $", "##profitlock", &bot_.profit_lock_dollars, 80, "%.2f");
     Theme::hint("Sell immediately once a position's unrealized profit "
                "reaches this many dollars, ahead of any other sell rule.");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(70);
-    ImGui::InputDouble("Panic %", &bot_.panic_loss_pct, 0, 0, "%.1f");
-    Theme::hint("Hard circuit-breaker: sells immediately, at any position "
-               "age, if unrealized loss crosses this percent. Overrides "
-               "the usual \"never sell at a loss until 300s old\" rule.");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(80);
-    ImGui::InputDouble("Panic $", &bot_.panic_loss_dollars, 0, 0, "%.2f");
-    Theme::hint("Same circuit-breaker, but in dollars \xE2\x80\x94 sells "
-               "immediately if unrealized loss crosses this amount, "
-               "whichever of the two (percent or dollars) triggers first.");
+    ImGui::SameLine(0, 16);
+    ImGui::TextUnformatted("Max pos");
     ImGui::SameLine();
     int maxpos = bot_.max_positions;
     ImGui::SetNextItemWidth(60);
-    if (ImGui::InputInt("Max pos", &maxpos)) bot_.max_positions = std::max(1, maxpos);
+    // step=0 so InputInt doesn't draw its own [-][+] buttons (those
+    // were eating all the width, leaving no room for the number
+    // itself); the shared PANIC CLOSE-style +/- buttons aren't needed
+    // here, just a plain numeric field.
+    if (ImGui::InputInt("##maxpos", &maxpos, 0, 0)) {
+        bot_.max_positions = std::max(1, maxpos);
+    }
     Theme::hint("Maximum number of symbols the bot will hold a position in "
                "at the same time.");
 
+    labeledField("Panic %", "##panicpct", &bot_.panic_loss_pct, 60, "%.1f");
+    Theme::hint("Hard circuit-breaker: sells immediately, at any position "
+               "age, if unrealized loss crosses this percent. Overrides "
+               "the usual \"never sell at a loss until 300s old\" rule.");
+    ImGui::SameLine(0, 16);
+    labeledField("Panic $", "##panicdollars", &bot_.panic_loss_dollars, 90, "%.2f");
+    Theme::hint("Same circuit-breaker, but in dollars \xE2\x80\x94 sells "
+               "immediately if unrealized loss crosses this amount, "
+               "whichever of the two (percent or dollars) triggers first.");
+
+    ImGui::TextUnformatted("Aggressiveness");
+    ImGui::SameLine();
     float aggr = static_cast<float>(bot_.aggressiveness);
     ImGui::SetNextItemWidth(160);
-    if (ImGui::SliderFloat("Aggressiveness", &aggr, 0.0f, 1.0f)) {
+    if (ImGui::SliderFloat("##aggr", &aggr, 0.0f, 1.0f)) {
         bot_.aggressiveness = aggr;
     }
     Theme::hint("0 = conservative (wider swing buffer, longer cooldown, "
                "won't buy on negative sentiment). 1 = aggressive (tighter "
                "buffer, shorter cooldown, tolerates mildly negative "
                "sentiment). Scales the GA-evolved buffer/cooldown further.");
-    ImGui::SameLine();
+    ImGui::SameLine(0, 16);
     bool discover = bot_.auto_discover;
     if (ImGui::Checkbox("Auto-discover", &discover)) bot_.auto_discover = discover;
     Theme::hint("When on, periodically scans Yahoo's trending tickers, "
