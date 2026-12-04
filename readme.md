@@ -46,6 +46,11 @@ shows recent Yahoo Finance headlines for every symbol you look up.
 - [CSV export](#csv-export)
 - [Panic close](#panic-close)
 - [Project layout](#project-layout)
+- [C++ port (c++trader)](#c-port-ctrader)
+  - [Dependencies](#dependencies)
+  - [Building](#building)
+  - [Running](#running)
+  - [What's different from the Python version](#whats-different-from-the-python-version)
 - [Troubleshooting](#troubleshooting)
 - [What this program is *not*](#what-this-program-is-not)
 - [Roadmap / ideas](#roadmap--ideas)
@@ -769,6 +774,102 @@ ScrollFrame (whole tab)
  ├── Orders block (260px)
  └── News block   (260px)
 ```
+
+---
+
+## C++ port (c++trader)
+
+`c++trader/` is a from-scratch C++20 port of the core engine and bot, with a
+Dear ImGui GUI instead of Tkinter/Matplotlib. It's a separate program — not
+required to run the Python app above — for anyone who wants a native build
+with no Python interpreter at runtime.
+
+It implements the same matching engine (`Broker`/`Order`/`Position`/
+`Account`), the same public Yahoo Finance endpoints (quotes, news RSS,
+trending tickers, weekly/history bars), and the same auto-trader strategy
+(swing-range lowball/highball limits, 300s loss-exit rule, dollar
+profit-lock, 20-week trend gate, cached headline sentiment, and a
+`GeneticTuner` that evolves timing parameters from real trade P/L).
+
+### Dependencies
+
+- A C++20 compiler (tested with GCC 14) and CMake 3.16+.
+- **GLFW3** and **OpenGL** (windowing/rendering backend for the GUI).
+- **libcurl** (HTTP requests to Yahoo Finance).
+- **nlohmann/json** (JSON parsing).
+- **Dear ImGui** — vendored as source under `c++trader/third_party/imgui`,
+  no package manager entry needed.
+
+Debian/Ubuntu:
+
+```bash
+sudo apt install build-essential cmake pkg-config \
+    libglfw3-dev libcurl4-openssl-dev nlohmann-json3-dev libgl1-mesa-dev
+```
+
+Fedora:
+
+```bash
+sudo dnf install gcc-c++ cmake pkgconf-pkg-config \
+    glfw-devel libcurl-devel json-devel mesa-libGL-devel
+```
+
+macOS (Homebrew):
+
+```bash
+brew install cmake glfw curl nlohmann-json
+```
+
+### Building
+
+```bash
+cd c++trader
+mkdir -p build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+make -j$(nproc)
+```
+
+This produces `c++trader/build/cpptrader`.
+
+If `third_party/imgui` is ever missing (e.g. a fresh clone that excluded
+it), re-vendor it with:
+
+```bash
+git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git \
+    c++trader/third_party/imgui
+rm -rf c++trader/third_party/imgui/.git
+```
+
+### Running
+
+```bash
+./build/cpptrader
+```
+
+A window opens with a Dashboard tab and a couple of default symbol tabs
+(AAPL, MSFT). Use the lookup box at the top to open more symbols. The
+`Auto-Trader Bot` panel on the Dashboard starts the strategy — same
+controls (trade size, take-profit %, profit lock, max positions,
+aggressiveness, auto-discover) as the Python app's bot panel.
+
+Bot/account state is **not persisted to disk yet** in the C++ version
+(the Python app's `~/.etrade_sandbox/state.json` equivalent hasn't been
+ported) — each run starts fresh with $10,000 paper cash.
+
+### What's different from the Python version
+
+- No Matplotlib — charts are drawn directly with ImGui's `ImDrawList`
+  (a lightweight polyline, no font-shaping/layout engine per frame),
+  which avoids the full-relayout redraw cost that was the dominant
+  startup/runtime cost in the Tkinter app.
+- No session replay, no CSV export, no price alerts, no multi-account —
+  only the engine + bot + a live dashboard/symbol view have been ported
+  so far.
+- `MarketData` opens one short-lived `CURL` easy handle per request
+  instead of reusing a shared handle, since research/discovery/
+  weekly-trend/history fetches all run on their own `std::thread`
+  concurrently, and libcurl easy handles aren't safe to share across
+  threads.
 
 ---
 
