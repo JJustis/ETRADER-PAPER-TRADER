@@ -9,6 +9,7 @@ pkg_check_modules(GLFW REQUIRED glfw3)
 find_package(CURL REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(OpenGL REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
 
@@ -35,12 +36,15 @@ add_executable(cpptrader
     src/autotrader_bot.cpp
     src/strategies/GeneticTuner.cpp
     src/ui/UiApp.cpp
+    src/brokers/OAuth1.cpp
+    src/brokers/EtradeBroker.cpp
 )
 target_include_directories(cpptrader PRIVATE src)
 target_link_libraries(cpptrader PRIVATE
     imgui
     CURL::libcurl
     nlohmann_json::nlohmann_json
+    OpenSSL::Crypto
     pthread
 )
 
@@ -60,15 +64,20 @@ add_executable(cpptrader_tests
     tests/test_backtest_engine.cpp
     tests/test_performance_metrics.cpp
     tests/test_period_split.cpp
+    tests/test_oauth1.cpp
     src/market/MarketData.cpp
     src/brokers/PaperBroker.cpp
     src/brokers/BacktestBroker.cpp
+    src/brokers/OAuth1.cpp
+    src/brokers/EtradeBroker.cpp
+    tests/test_etrade_broker.cpp
     src/strategies/GeneticTuner.cpp
 )
 target_include_directories(cpptrader_tests PRIVATE src)
 target_link_libraries(cpptrader_tests PRIVATE
     CURL::libcurl
     nlohmann_json::nlohmann_json
+    OpenSSL::Crypto
     pthread
 )
 add_test(NAME cpptrader_tests COMMAND cpptrader_tests)
