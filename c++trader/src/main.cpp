@@ -7,6 +7,7 @@
 
 #include "brokers/PaperBroker.h"
 #include "market/MarketData.h"
+#include "market/MarketCache.h"
 #include "autotrader_bot.h"
 #include "ui/UiApp.h"
 #include "ui/Theme.h"
@@ -42,8 +43,9 @@ int main() {
 
     PaperBroker broker(10000.0);
     MarketData market;
-    AutoTraderBot bot(broker, market);
-    UiApp app(broker, market, bot);
+    MarketCache marketCache(90.0); // 90s max anchor age before data is stale
+    AutoTraderBot bot(broker, market, marketCache);
+    UiApp app(broker, market, bot, marketCache);
 
     // Open a couple of default symbols so there's something to watch
     // immediately, matching the Python app's default startup symbols.

@@ -4,6 +4,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 
 using json = nlohmann::json;
 
@@ -138,6 +139,19 @@ Quote MarketData::quote(const std::string& symbolIn, const std::string& range,
         q.change = q.price - previous;
         q.pct = q.change / previous * 100.0;
     }
+    q.previous_close = previous;
+
+    if (meta.contains("regularMarketVolume") &&
+        !meta["regularMarketVolume"].is_null()) {
+        q.volume = meta["regularMarketVolume"].get<double>();
+    }
+    if (meta.contains("regularMarketTime") &&
+        !meta["regularMarketTime"].is_null()) {
+        q.market_timestamp = meta["regularMarketTime"].get<int64_t>();
+    }
+    q.fetched_at = std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    q.source = DataSource::Live; // real fetch from Yahoo, just now
 
     if (!full) {
         q.has_history = false;

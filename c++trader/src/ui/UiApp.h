@@ -1,6 +1,7 @@
 #pragma once
 #include "brokers/BrokerInterface.h"
 #include "market/MarketData.h"
+#include "market/MarketCache.h"
 #include "autotrader_bot.h"
 #include <deque>
 #include <map>
@@ -43,7 +44,8 @@ struct SymbolState {
 
 class UiApp {
 public:
-    UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot);
+    UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot,
+         MarketCache& market_cache);
 
     void openSymbol(const std::string& symbol, bool select);
     std::set<std::string> openSymbols();
@@ -59,6 +61,7 @@ private:
     BrokerInterface& broker_;
     MarketData& market_;
     AutoTraderBot& bot_;
+    MarketCache& market_cache_;
 
     std::map<std::string, SymbolState> symbols_;
     std::map<std::string, double> last_prices_;

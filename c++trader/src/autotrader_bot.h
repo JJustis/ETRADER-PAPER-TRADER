@@ -1,6 +1,7 @@
 #pragma once
 #include "brokers/BrokerInterface.h"
 #include "market/MarketData.h"
+#include "market/MarketCache.h"
 #include "strategies/GeneticTuner.h"
 #include "strategies/Strategy.h"
 #include <deque>
@@ -36,7 +37,8 @@
 // as one of "the bots," not purely a drop-in Strategy.
 class AutoTraderBot : public Strategy {
 public:
-    AutoTraderBot(BrokerInterface& broker, MarketData& market);
+    AutoTraderBot(BrokerInterface& broker, MarketData& market,
+                 MarketCache& market_cache);
 
     bool enabled = false;
     double trade_dollars = 1000.0;
@@ -88,6 +90,7 @@ public:
 private:
     BrokerInterface& broker_;
     MarketData& market_;
+    MarketCache& market_cache_;
     std::mutex mu_; // guards shared maps touched by background threads
 
     std::map<std::string, double> last_trade_ts_;

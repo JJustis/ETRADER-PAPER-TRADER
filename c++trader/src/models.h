@@ -59,6 +59,27 @@ struct Bar {
     double o = 0, h = 0, l = 0, c = 0, v = 0;
 };
 
+// Where a Quote's data actually came from — the UI must show this,
+// and the bot must never trade on anything but Live (Phase 3
+// requirement: "never interpret a missing or stale quote as a valid
+// trading opportunity").
+enum class DataSource {
+    Live,        // just fetched from a real quote endpoint
+    Delayed,     // real data, but the provider/feed is known-delayed
+    Historical,  // a historical bar, not a current quote
+    Simulated,   // locally-generated (e.g. LiveTicker's random walk)
+};
+
+inline const char* toString(DataSource s) {
+    switch (s) {
+        case DataSource::Live:       return "LIVE";
+        case DataSource::Delayed:    return "DELAYED";
+        case DataSource::Historical: return "HISTORICAL";
+        case DataSource::Simulated:  return "SIMULATED";
+    }
+    return "UNKNOWN";
+}
+
 struct Quote {
     std::string symbol;
     double price = 0.0;
@@ -67,6 +88,21 @@ struct Quote {
     std::vector<double> history; // recent closes
     std::vector<Bar> bars;
     bool has_history = false;
+
+    // Added in Phase 3 (market-data upgrade). bid/ask/sizes are not
+    // available from Yahoo's public chart endpoint (that needs a
+    // licensed Level 1 feed) — has_bid_ask stays false and
+    // bid/ask/bid_size/ask_size stay at 0 until a provider that
+    // actually has them is wired in. volume/previous_close/timestamp
+    // ARE real, from the same endpoint's meta block.
+    double bid = 0.0, ask = 0.0;
+    int64_t bid_size = 0, ask_size = 0;
+    bool has_bid_ask = false;
+    double volume = 0.0;
+    double previous_close = 0.0;
+    int64_t market_timestamp = 0; // unix seconds, provider's regularMarketTime
+    double fetched_at = 0.0;      // unix seconds (our clock), when we received this
+    DataSource source = DataSource::Live;
 };
 
 struct NewsItem {

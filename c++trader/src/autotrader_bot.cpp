@@ -40,8 +40,9 @@ int scoreTitle(const std::string& titleLower) {
 }
 } // namespace
 
-AutoTraderBot::AutoTraderBot(BrokerInterface& broker, MarketData& market)
-    : broker_(broker), market_(market) {}
+AutoTraderBot::AutoTraderBot(BrokerInterface& broker, MarketData& market,
+                            MarketCache& market_cache)
+    : broker_(broker), market_(market), market_cache_(market_cache) {}
 
 void AutoTraderBot::note(const std::string& msg) {
     std::string stamped = hhmmss() + "  " + msg;
@@ -470,6 +471,19 @@ AutoTraderBot::Snapshot AutoTraderBot::snapshot(const std::string& symbol) {
 
 void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!enabled || live_price <= 0) return;
+    // Phase 3 safety requirement: never treat stale/missing data as a
+    // valid trading opportunity. Exits (sell/panic-sell/force-exit)
+    // are still allowed on stale data below — getting out of a
+    // position shouldn't be blocked by a data outage — but no NEW
+    // position may be opened while the symbol's quote anchor is
+    // stale. See market/MarketCache.h for why this checks anchor age
+    // rather than refusing to act on simulated ticks outright.
+    bool dataStale = market_cache_.isStale(symbol);
+    if (dataStale) {
+        maybeLogStatus(symbol, "data stale (" +
+                      std::to_string(static_cast<int>(market_cache_.anchorAgeSec(symbol))) +
+                      "s since last real quote) \xE2\x80\x94 exits still allowed, no new entries");
+    }
     recordPrice(symbol, live_price);
     trackFills(symbol);
     if (needsResearch(symbol)) research(symbol);
@@ -588,7 +602,8 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     double momentum = recentMomentumPct(symbol);
     bool momentumOk = momentum <= effectiveMomentumGuard();
 
-    if (sentiment >= minSentiment && RiskManager::hasPositionCapacity(openPositionCount(), max_positions) &&
+    if (!dataStale && sentiment >= minSentiment &&
+        RiskManager::hasPositionCapacity(openPositionCount(), max_positions) &&
         haveAvg && momentumOk && weeklyOk) {
         buyLow(symbol, live_price, swingAvg, sentiment);
     } else {
@@ -598,6 +613,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
             if (!first) reasons << ", ";
             reasons << r; first = false;
         };
+        if (dataStale) add("data stale, no new entries");
         if (sentiment < minSentiment) add("sentiment " + std::to_string(sentiment));
         if (!RiskManager::hasPositionCapacity(openPositionCount(), max_positions)) add("max positions reached");
         if (!haveAvg) add("not enough swing history");

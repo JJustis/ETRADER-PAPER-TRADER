@@ -47,8 +47,9 @@ double LiveTicker::tick() {
     return price;
 }
 
-UiApp::UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot)
-    : broker_(broker), market_(market), bot_(bot) {
+UiApp::UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot,
+            MarketCache& market_cache)
+    : broker_(broker), market_(market), bot_(bot), market_cache_(market_cache) {
     bot_.open_symbol_cb = [this](const std::string& sym, bool select) {
         postToMainThread([this, sym, select]() { openSymbol(sym, select); });
     };
@@ -87,6 +88,8 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
                 s.last_price = q.price;
                 s.has_quote = true;
                 last_prices_[symbol] = q.price;
+                market_cache_.updateAnchor(symbol, q);
+                market_cache_.updateCurrentPrice(symbol, q.price, DataSource::Live);
                 s.ticker.setAnchor(q.price, q.change);
                 if (q.has_history) {
                     s.prices.assign(q.history.begin(), q.history.end());
@@ -109,6 +112,7 @@ void UiApp::tick(double dt) {
             if (!s.has_quote) continue;
             double px = s.ticker.tick();
             last_prices_[sym] = px;
+            market_cache_.updateCurrentPrice(sym, px, DataSource::Simulated);
             s.prices.push_back(px);
             while (s.prices.size() > 600) s.prices.pop_front();
             broker_.process(sym, px);
@@ -450,6 +454,35 @@ void UiApp::drawSymbolTab(SymbolState& s) {
     double chg = s.ticker.changeVal(), pct = s.ticker.pct();
     ImGui::TextColored(chg >= 0 ? Theme::Up : Theme::Down,
                        "%+.2f (%+.2f%%)", chg, pct);
+
+    // Phase 3 requirement: the UI must clearly identify what kind of
+    // data is being displayed, and flag staleness visibly rather than
+    // silently showing a frozen/simulated price as if it were real.
+    ImGui::SameLine(0, 16);
+    double curPrice;
+    DataSource curSource;
+    bool haveCurrent = market_cache_.currentPrice(s.symbol, curPrice, curSource);
+    bool stale = market_cache_.isStale(s.symbol);
+    if (stale) {
+        ImGui::TextColored(Theme::Warn, "\xE2\x97\x8F STALE (%.0fs)",
+                           market_cache_.anchorAgeSec(s.symbol));
+        Theme::hint("No real quote for this symbol in over "
+                    "90s \xE2\x80\x94 the bot will not open new positions "
+                    "on this data until a fresh quote arrives. Existing "
+                    "positions can still be exited.");
+    } else if (haveCurrent && curSource == DataSource::Simulated) {
+        ImGui::TextColored(Theme::FgDim, "\xE2\x97\x8F SIMULATED");
+        Theme::hint("Price is interpolated between real quotes (same "
+                    "technique the original app used to animate the "
+                    "chart) \xE2\x80\x94 the underlying anchor is fresh, "
+                    "so trading is still allowed.");
+    } else if (haveCurrent && curSource == DataSource::Live) {
+        ImGui::TextColored(Theme::Up, "\xE2\x97\x8F LIVE");
+        Theme::hint("Real quote just fetched from the provider.");
+    } else {
+        ImGui::TextColored(Theme::FgDim, "\xE2\x97\x8F NO DATA");
+        Theme::hint("No quote received yet for this symbol.");
+    }
 
     // Live strategy/account panel: what the bot currently sees for
     // this symbol and what it's actually holding, refreshed every
