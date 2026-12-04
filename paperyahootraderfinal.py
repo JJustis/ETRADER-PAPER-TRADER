@@ -105,6 +105,58 @@ QUOTE_POLL_MS   = 15000
 REPLAY_STEP_MS  = 500
 
 
+def style_chart_axes(ax, figure):
+    """Shared dark-theme styling for any matplotlib ax/figure pair —
+    used by the live chart and the 1yr/all-time history charts."""
+    ax.set_facecolor(COLORS["panel"])
+    figure.patch.set_facecolor(COLORS["panel"])
+    for spine in ax.spines.values():
+        spine.set_color(COLORS["border"])
+    ax.tick_params(colors=COLORS["fg_dim"], labelsize=8)
+    ax.xaxis.label.set_color(COLORS["fg_dim"])
+    ax.yaxis.label.set_color(COLORS["fg_dim"])
+    ax.title.set_color(COLORS["fg"])
+    ax.grid(True, alpha=0.15, color=COLORS["grid"])
+
+
+# ---------------------------------------------------------------------
+# Trend-segment detection (for chart low->high shading)
+# ---------------------------------------------------------------------
+
+def find_trend_segments(values, min_len=3):
+    """Splits a price series into alternating low->high / high->low
+    segments by locating local extrema (direction reversals), then
+    returns only the upward (low->high) segments as
+    (start_idx, end_idx, pct_margin) tuples. Used to shade each swing
+    on the chart by how profitable that swing would have been to
+    catch, relative to the other swings in view."""
+    if len(values) < min_len + 1:
+        return []
+
+    # Locate local extrema indices (simple direction-change detection).
+    extrema = [0]
+    direction = 0
+    for i in range(1, len(values)):
+        step = values[i] - values[i - 1]
+        if step == 0:
+            continue
+        new_dir = 1 if step > 0 else -1
+        if direction != 0 and new_dir != direction:
+            extrema.append(i - 1)
+        direction = new_dir
+    extrema.append(len(values) - 1)
+
+    segments = []
+    for a, b in zip(extrema, extrema[1:]):
+        if b - a < min_len:
+            continue
+        lo, hi = values[a], values[b]
+        if hi > lo and lo > 0:
+            pct = (hi - lo) / lo * 100
+            segments.append((a, b, pct))
+    return segments
+
+
 # ---------------------------------------------------------------------
 # Order book (synthetic depth)
 # ---------------------------------------------------------------------
@@ -132,6 +184,7 @@ class OrderBook:
 # ---------------------------------------------------------------------
 
 class MarketData:
+    TRENDING_URL = "https://query1.finance.yahoo.com/v1/finance/trending/US"
     CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
     NEWS_URL  = (
         "https://feeds.finance.yahoo.com/rss/2.0/headline"
@@ -302,6 +355,47 @@ class MarketData:
             if len(items) >= max_items:
                 break
         return items
+
+    # ----------------------------------------------------------------
+    def trending(self, max_symbols=20):
+        """Yahoo's public trending-tickers list (news/volume driven).
+        Used by the bot to discover new symbols to research."""
+        r = self.session.get(self.TRENDING_URL, timeout=10)
+        r.raise_for_status()
+        payload = r.json()
+        result = payload.get("finance", {}).get("result") or []
+        if not result:
+            return []
+        quotes = result[0].get("quotes", [])
+        symbols = []
+        for q in quotes:
+            sym = q.get("symbol", "")
+            if sym and "-" not in sym and "." not in sym:
+                symbols.append(sym.upper())
+            if len(symbols) >= max_symbols:
+                break
+        return symbols
+
+    # ----------------------------------------------------------------
+    def weekly_bars(self, symbol, weeks=20):
+        """Weekly closes for the last `weeks` weeks, oldest first. Used
+        for the long-term trend gate — a single extra request per
+        symbol, refreshed occasionally rather than every tick."""
+        params = {"range": "2y", "interval": "1wk"}
+        r = self.session.get(
+            self.CHART_URL.format(symbol=symbol.upper()),
+            params=params, timeout=10,
+        )
+        r.raise_for_status()
+        payload = r.json()
+        result = payload.get("chart", {}).get("result")
+        if not result:
+            raise RuntimeError(f"No weekly data for '{symbol}'.")
+        quote = result[0]["indicators"]["quote"][0]
+        closes = [c for c in quote.get("close", []) if c is not None]
+        if not closes:
+            raise RuntimeError(f"No weekly closes for '{symbol}'.")
+        return closes[-weeks:]
 
 
 # ---------------------------------------------------------------------
@@ -547,6 +641,15 @@ class Broker:
                 n += 1
         return n
 
+    def cancel_autobot_orders(self, symbol):
+        n = 0
+        for o in self.acct.orders:
+            if o.symbol == symbol and o.status == "OPEN" and \
+               o.note.startswith("autobot"):
+                o.status = "CANCELLED"
+                n += 1
+        return n
+
     def process(self, symbol, price):
         changed = False
         for order in self.acct.orders:
@@ -715,27 +818,770 @@ class Broker:
 
 
 # ---------------------------------------------------------------------
+# Genetic parameter tuner
+# ---------------------------------------------------------------------
+
+class GeneticTuner:
+    """Evolves the bot's timing parameters from real trade outcomes.
+
+    Each genome is a {buffer_pct, cooldown_sec, momentum_guard_pct}
+    triple. Every completed round-trip trade (buy -> sell) is scored
+    by its realized P/L and credited to whichever genome was active
+    for that trade. Periodically the population is ranked, the worst
+    performers are culled, and new genomes are bred from the best
+    survivors (crossover + mutation). The current best genome is what
+    the bot actually trades with.
+
+    This is intentionally simple (no backtesting engine) — it learns
+    from what actually happened in this paper account, slowly, the
+    same way a human would adjust after noticing a pattern.
+    """
+
+    GENE_RANGES = {
+        "buffer_pct":          (0.0005, 0.0025),  # 0.05%..0.25% dip/pop
+        "cooldown_sec":        (3.0, 45.0),
+        "momentum_guard_pct":  (0.03, 0.40),
+    }
+
+    def __init__(self, population_size=6, evolve_every=5):
+        self.population_size = population_size
+        self.evolve_every = evolve_every
+        self.population = [self._random_genome() for _ in range(population_size)]
+        self.fitness = [[] for _ in range(population_size)]  # P/L samples
+        self.best_idx = 0
+        self.trades_since_evolve = 0
+        self.generation = 0
+
+    def _random_genome(self):
+        return {k: random.uniform(lo, hi)
+                for k, (lo, hi) in self.GENE_RANGES.items()}
+
+    def current(self):
+        return self.population[self.best_idx]
+
+    def record_trade(self, pnl):
+        """Credits a completed trade's P/L to the active genome and
+        evolves the population once enough samples have come in."""
+        self.fitness[self.best_idx].append(pnl)
+        self.trades_since_evolve += 1
+        if self.trades_since_evolve >= self.evolve_every:
+            self._evolve()
+            self.trades_since_evolve = 0
+
+    def _avg_fitness(self, i):
+        samples = self.fitness[i]
+        return sum(samples) / len(samples) if samples else 0.0
+
+    def _evolve(self):
+        self.generation += 1
+        ranked = sorted(range(self.population_size),
+                        key=lambda i: self._avg_fitness(i), reverse=True)
+        survivors = ranked[:max(2, self.population_size // 2)]
+
+        new_population = [self.population[i] for i in survivors]
+        new_fitness = [self.fitness[i] for i in survivors]
+        while len(new_population) < self.population_size:
+            a, b = random.sample(survivors, 2) if len(survivors) >= 2 \
+                else (survivors[0], survivors[0])
+            child = self._crossover(self.population[a], self.population[b])
+            child = self._mutate(child)
+            new_population.append(child)
+            new_fitness.append([])
+
+        self.population = new_population
+        self.fitness = new_fitness
+        self.best_idx = 0  # ranked[0]'s genome is now population[0]
+
+    def _crossover(self, g1, g2):
+        return {k: random.choice([g1[k], g2[k]]) for k in g1}
+
+    def _mutate(self, genome, rate=0.3, strength=0.25):
+        out = dict(genome)
+        for k, (lo, hi) in self.GENE_RANGES.items():
+            if random.random() < rate:
+                span = hi - lo
+                out[k] = max(lo, min(hi, out[k] + random.uniform(-1, 1) *
+                                     span * strength))
+        return out
+
+    def summary(self):
+        g = self.current()
+        return (f"gen {self.generation}, pop {self.population_size}, "
+               f"buffer {g['buffer_pct']*100:.3f}%, "
+               f"cooldown {g['cooldown_sec']:.0f}s, "
+               f"momentum guard {g['momentum_guard_pct']:.2f}%")
+
+
+# ---------------------------------------------------------------------
+# Auto-trading bot
+# ---------------------------------------------------------------------
+
+class AutoTraderBot:
+    """
+    Self-driving paper-trading bot.
+
+    Research step: for each watched symbol it looks at recent
+    headlines (simple keyword sentiment scan of the Yahoo RSS feed)
+    and writes its reasoning to the log so the user can see *why* it
+    did what it did.
+
+    Trade step: pure swing-range trading. Places a limit BUY
+    lowballed near the recent swing low rather than chasing the live
+    price — it only fills if price dips back toward where this
+    symbol has tended to bottom out. While holding a position, places
+    a limit SELL highballed near the recent swing high, where price
+    has tended to regress. No reactive panic-exit on a momentary
+    trend flip or single negative headline (that caused whipsaw
+    losses: buy low, get sold out seconds later on noise, repeat).
+    The only early exits are a hard take-profit/stop-loss percentage
+    and an immediate profit-lock sell once unrealized P/L on a
+    position reaches profit_lock_dollars. Everything goes through
+    Broker.submit_limit, so fills still run through the normal
+    matching engine on the next price tick, and standing orders get
+    re-priced (not re-spammed) as the swing range drifts.
+    """
+
+    POS_WORDS = ("beat", "beats", "surge", "soar", "jump", "rally",
+                 "upgrade", "record", "growth", "strong", "profit",
+                 "win", "gain", "bullish", "outperform", "raises")
+    NEG_WORDS = ("miss", "misses", "plunge", "slump", "fall", "falls",
+                 "downgrade", "lawsuit", "probe", "cut", "layoff",
+                 "weak", "loss", "bearish", "underperform", "fraud",
+                 "recall", "crash", "slash")
+
+    def __init__(self, app, fast=5, slow=20, trade_dollars=1000.0,
+                 take_profit_pct=3.0, stop_loss_pct=-2.0,
+                 max_positions=5, cooldown_sec=30, research_sec=90,
+                 auto_discover=True, discover_sec=120,
+                 discover_min_sentiment=2, swing_window_sec=300,
+                 aggressiveness=0.3, profit_lock_dollars=5.0,
+                 momentum_guard_pct=0.15):
+        self.app = app
+        self.broker = app.broker
+        self.enabled = False
+        self.fast = fast
+        self.slow = slow
+        self.trade_dollars = trade_dollars
+        self.take_profit_pct = take_profit_pct
+        self.stop_loss_pct = stop_loss_pct
+        self.max_positions = max_positions
+        self.cooldown_sec = cooldown_sec
+        self.research_sec = research_sec
+        self.auto_discover = auto_discover
+        self.discover_sec = discover_sec
+        self.discover_min_sentiment = discover_min_sentiment
+        self.swing_window_sec = swing_window_sec
+        self.aggressiveness = max(0.0, min(1.0, aggressiveness))
+        self.profit_lock_dollars = profit_lock_dollars
+        self.momentum_guard_pct = momentum_guard_pct
+        self.tuner = GeneticTuner()
+        # Caps how many background fetches (research/weekly-trend) can
+        # run at once, so opening many symbols at startup doesn't fire
+        # a burst of simultaneous network threads all competing for
+        # CPU with the UI.
+        self._fetch_slots = threading.BoundedSemaphore(3)
+        self._open_trade_genome = {}  # symbol -> genome used for its buy
+        self._open_trade_ts = {}      # symbol -> time the position was opened
+        self.min_loss_exit_age_sec = 300
+        self._weekly_trend = {}       # symbol -> ('up'|'down'|'flat', ts)
+        self._weekly_fetching = set()
+        self.weekly_trend_refresh_sec = 6 * 3600
+        self._last_trade_ts = {}
+        self._last_research_ts = {}
+        self._sentiment = {}          # symbol -> (score, headline, ts)
+        self._seen_headlines = {}     # symbol -> set of cached titles
+        self._price_history = {}      # symbol -> deque[(ts, price)]
+        self._last_discover_ts = 0.0
+        self._discovering = False
+        self._watchlist = set()       # symbols the bot opened itself
+        self._last_status_ts = {}     # symbol -> last "holding" log time
+        self.status_interval_sec = 60
+        self.log = deque(maxlen=200)
+        self.status = "idle"
+        self.on_update = None         # UI callback, set by TradingApp
+
+    def _note(self, msg):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log.appendleft(f"{stamp}  {msg}")
+        if self.on_update:
+            self.on_update()
+
+    @staticmethod
+    def _sma(values, n):
+        if len(values) < n:
+            return None
+        window = list(values)[-n:]
+        return sum(window) / n
+
+    # ------------------------------------------------------------
+    # Aggressiveness: a single 0..1 dial that loosens every gate at
+    # once — lowball/highball buffers, cooldown, and the sentiment
+    # bar — instead of tuning several knobs by hand.
+    # ------------------------------------------------------------
+    def _effective_cooldown(self):
+        """Cooldown comes from the GA-evolved genome (learned from real
+        trade P/L), with aggressiveness as a secondary multiplier."""
+        base = self.tuner.current()["cooldown_sec"]
+        return base * (1.0 - 0.8 * self.aggressiveness)
+
+    def _swing_buffer_pct(self):
+        """How far below the 5-min average to lowball a buy (and above
+        the swing high to highball a sell) — comes from the
+        GA-evolved genome, scaled a bit further by aggressiveness."""
+        base = self.tuner.current()["buffer_pct"]
+        return base * (1.0 - 0.5 * self.aggressiveness)
+
+    def _effective_momentum_guard(self):
+        return self.tuner.current()["momentum_guard_pct"]
+
+    def _min_buy_sentiment(self):
+        """Sentiment floor to allow a buy — aggressive bots will buy
+        into mildly negative headlines, conservative ones won't."""
+        return 0 if self.aggressiveness < 0.6 else -3
+
+    def _on_cooldown(self, symbol):
+        last = self._last_trade_ts.get(symbol, 0)
+        return (time.time() - last) < self._effective_cooldown()
+
+    def _mark_traded(self, symbol):
+        self._last_trade_ts[symbol] = time.time()
+
+    def _track_fills(self, symbol):
+        """Detects position open/close transitions to feed the GA:
+        records which genome was active when a position opened, and
+        credits that genome with the realized P/L once it closes."""
+        pos = self.broker.position(symbol)
+        was_open = symbol in self._open_trade_ts
+
+        if pos.shares > 0 and not was_open:
+            self._open_trade_genome[symbol] = dict(self.tuner.current())
+            self._open_trade_ts[symbol] = time.time()
+        elif pos.shares == 0 and was_open:
+            del self._open_trade_ts[symbol]
+            self._open_trade_genome.pop(symbol, None)
+            recent_sells = [
+                o for o in self.broker.acct.orders
+                if o.symbol == symbol and o.side == "SELL" and
+                o.status == "FILLED" and o.note.startswith("autobot")
+            ]
+            if recent_sells:
+                pnl = recent_sells[-1].pnl
+                self.tuner.record_trade(pnl)
+                self._note(f"GA: credited {pnl:+.2f} to genome "
+                          f"({self.tuner.summary()})")
+
+    def _open_position_count(self):
+        return sum(1 for p in self.broker.acct.positions.values()
+                   if p.shares > 0)
+
+    # ------------------------------------------------------------
+    # Research: headline sentiment, refreshed every research_sec.
+    # Headlines are cached per symbol so a story already scored once
+    # doesn't get re-read and re-scored on every pass — only genuinely
+    # new stories move the running sentiment score.
+    # ------------------------------------------------------------
+    def _needs_research(self, symbol):
+        last = self._last_research_ts.get(symbol, 0)
+        return (time.time() - last) >= self.research_sec
+
+    def _score_new_headlines(self, symbol, items):
+        """Scores only headlines not already in this symbol's cache.
+        Returns (new_score_delta, new_hit_headline, new_count)."""
+        seen = self._seen_headlines.setdefault(symbol, set())
+        delta = 0
+        hit_headline = ""
+        new_count = 0
+        for it in items:
+            title = it["title"]
+            if title in seen:
+                continue
+            seen.add(title)
+            new_count += 1
+            title_low = title.lower()
+            s = sum(w in title_low for w in self.POS_WORDS) - \
+                sum(w in title_low for w in self.NEG_WORDS)
+            if s and not hit_headline:
+                hit_headline = title
+            delta += s
+        # Cap cache size per symbol so it doesn't grow unbounded.
+        if len(seen) > 300:
+            self._seen_headlines[symbol] = set(list(seen)[-200:])
+        return delta, hit_headline, new_count
+
+    def research(self, symbol):
+        """Kicks off a background headline fetch + sentiment score for
+        `symbol`. Non-blocking: the Yahoo RSS call runs on a daemon
+        thread so it never stalls the UI loop."""
+        self._last_research_ts[symbol] = time.time()
+        threading.Thread(target=self._research_worker, args=(symbol,),
+                         daemon=True).start()
+
+    def _research_worker(self, symbol):
+        with self._fetch_slots:
+            try:
+                items = self.app.market.news(symbol, max_items=10)
+            except Exception as e:
+                self.app._safe_after(self._note,
+                                     f"RESEARCH {symbol}: news lookup "
+                                     f"failed ({e})")
+                return
+            self._finish_research(symbol, items)
+
+    def _finish_research(self, symbol, items):
+        delta, hit_headline, new_count = \
+            self._score_new_headlines(symbol, items)
+        if new_count == 0:
+            self.app._safe_after(
+                self._note,
+                f"RESEARCH {symbol}: no new headlines "
+                f"(cached {len(items)}), sentiment unchanged "
+                f"({self.sentiment_for(symbol):+d})")
+            return
+        prev_score = self.sentiment_for(symbol)
+        score = prev_score + delta
+        prev_headline = self._sentiment.get(symbol, (0, "", 0))[1]
+        self._sentiment[symbol] = (score, hit_headline or prev_headline,
+                                   time.time())
+        verdict = "bullish" if score > 0 else \
+                 "bearish" if score < 0 else "neutral"
+        self.app._safe_after(
+            self._note,
+            f"RESEARCH {symbol}: {new_count} new headline(s), "
+            f"sentiment {verdict} ({score:+d})"
+            + (f' — "{hit_headline}"' if hit_headline else ""))
+
+    # ------------------------------------------------------------
+    # 20-week trend gate: only buy symbols whose multi-month
+    # direction isn't clearly down, independent of the short-term
+    # swing-range logic.
+    # ------------------------------------------------------------
+    def _needs_weekly_refresh(self, symbol):
+        _, ts = self._weekly_trend.get(symbol, (None, 0))
+        return (time.time() - ts) >= self.weekly_trend_refresh_sec
+
+    def maybe_refresh_weekly_trend(self, symbol):
+        if symbol in self._weekly_fetching or \
+           not self._needs_weekly_refresh(symbol):
+            return
+        self._weekly_fetching.add(symbol)
+        threading.Thread(target=self._weekly_trend_worker,
+                         args=(symbol,), daemon=True).start()
+
+    def _weekly_trend_worker(self, symbol):
+        with self._fetch_slots:
+            try:
+                closes = self.app.market.weekly_bars(symbol, weeks=20)
+            except Exception as e:
+                self.app._safe_after(
+                    self._note, f"WEEKLY {symbol}: lookup failed ({e})")
+                self._weekly_fetching.discard(symbol)
+                return
+
+        if len(closes) < 4:
+            self._weekly_fetching.discard(symbol)
+            return
+
+        first, last = closes[0], closes[-1]
+        overall_pct = (last - first) / first * 100 if first else 0.0
+        half = len(closes) // 2
+        first_half_avg = sum(closes[:half]) / half
+        second_half_avg = sum(closes[half:]) / (len(closes) - half)
+        drift_pct = (second_half_avg - first_half_avg) / first_half_avg \
+            * 100 if first_half_avg else 0.0
+
+        if overall_pct > 3 and drift_pct > 0:
+            trend = "up"
+        elif overall_pct < -3 and drift_pct < 0:
+            trend = "down"
+        else:
+            trend = "flat"
+
+        self._weekly_trend[symbol] = (trend, time.time())
+        self._weekly_fetching.discard(symbol)
+        self.app._safe_after(
+            self._note,
+            f"WEEKLY {symbol}: {len(closes)}wk trend {trend} "
+            f"({overall_pct:+.1f}% over the period)")
+
+    def _weekly_trend_for(self, symbol):
+        trend, _ = self._weekly_trend.get(symbol, (None, 0))
+        return trend  # None until the first fetch completes
+
+    def sentiment_for(self, symbol):
+        return self._sentiment.get(symbol, (0, "", 0))[0]
+
+    # ------------------------------------------------------------
+    # Discovery: find new symbols worth watching, via trending list +
+    # headline sentiment, then open a tab so evaluate() starts trading it
+    # ------------------------------------------------------------
+    def _needs_discovery(self):
+        return (time.time() - self._last_discover_ts) >= self.discover_sec
+
+    def maybe_discover(self):
+        if not self.enabled or not self.auto_discover:
+            return
+        if self._discovering or not self._needs_discovery():
+            return
+        self._last_discover_ts = time.time()
+        self._discovering = True
+        threading.Thread(target=self._discover_worker,
+                         daemon=True).start()
+
+    def _discover_worker(self):
+        try:
+            candidates = self.app.market.trending(max_symbols=20)
+        except Exception as e:
+            self.app._safe_after(self._note,
+                                 f"DISCOVER: trending lookup failed ({e})")
+            self._discovering = False
+            return
+
+        already = set(self.app.tabs.keys())
+        unseen = [s for s in candidates if s not in already][:8]
+        if not unseen:
+            self.app._safe_after(self._note,
+                                 "DISCOVER: no new trending symbols.")
+            self._discovering = False
+            return
+        self.app._safe_after(
+            self._note,
+            f"DISCOVER: scanning {len(unseen)} trending symbols "
+            f"({', '.join(unseen)})")
+
+        for symbol in unseen:
+            if self._open_position_count() >= self.max_positions:
+                break
+            try:
+                items = self.app.market.news(symbol, max_items=10)
+            except Exception:
+                continue
+            delta, hit_headline, _new_count = \
+                self._score_new_headlines(symbol, items)
+            score = self.sentiment_for(symbol) + delta
+            prev_headline = self._sentiment.get(symbol, (0, "", 0))[1]
+            self._sentiment[symbol] = (score, hit_headline or prev_headline,
+                                       time.time())
+            self._last_research_ts[symbol] = time.time()
+
+            effective_min = self.discover_min_sentiment * \
+                (1.0 - 0.7 * self.aggressiveness)
+            if score >= effective_min:
+                self.app._safe_after(
+                    self._note,
+                    f"DISCOVER: {symbol} looks bullish ({score:+d}) — "
+                    f'opening & watching. "{hit_headline}"')
+                self.app._safe_after(self._watch_new_symbol, symbol)
+            else:
+                self.app._safe_after(
+                    self._note,
+                    f"DISCOVER: {symbol} sentiment {score:+d}, "
+                    f"skipping.")
+        self._discovering = False
+
+    def _watch_new_symbol(self, symbol):
+        self._watchlist.add(symbol)
+        self.app.open_symbol(symbol, select=False)
+
+    # ------------------------------------------------------------
+    # Swing-range detection
+    # ------------------------------------------------------------
+    def _record_price(self, symbol, live_price):
+        """Appends a timestamped sample to this symbol's own price
+        history so swing low/high can be measured over a real
+        wall-clock window, independent of the chart's tick-count
+        deque (which is tuned for rendering, not analysis)."""
+        hist = self._price_history.setdefault(symbol, deque())
+        now = time.time()
+        hist.append((now, live_price))
+        cutoff = now - self.swing_window_sec - 30  # small retention margin
+        while hist and hist[0][0] < cutoff:
+            hist.popleft()
+
+    def _windowed_prices(self, symbol):
+        hist = self._price_history.get(symbol)
+        if not hist:
+            return []
+        cutoff = time.time() - self.swing_window_sec
+        return [p for ts, p in hist if ts >= cutoff]
+
+    def _swing_range(self, symbol):
+        """Swing low/high over the last swing_window_sec of real time —
+        the band this symbol has actually traded in recently, used to
+        highball sells instead of chasing the live tape."""
+        window = self._windowed_prices(symbol)
+        if len(window) < 5:
+            return None, None
+        return min(window), max(window)
+
+    def _swing_average(self, symbol):
+        """Average price over the 5-min window — the buy reference.
+        Using the mean rather than the bare minimum means a single
+        freak low tick can't be mistaken for "the real low"; the bot
+        buys dips below the average instead of chasing whatever the
+        live tape happens to read."""
+        window = self._windowed_prices(symbol)
+        if len(window) < 5:
+            return None
+        return sum(window) / len(window)
+
+    def _recent_momentum_pct(self, symbol, lookback_sec=20):
+        """% change over the last lookback_sec — used to avoid buying
+        a dip that's already bounced and is climbing back up fast."""
+        hist = self._price_history.get(symbol)
+        if not hist or len(hist) < 2:
+            return 0.0
+        cutoff = time.time() - lookback_sec
+        recent = [p for ts, p in hist if ts >= cutoff]
+        if len(recent) < 2 or recent[0] <= 0:
+            return 0.0
+        return (recent[-1] - recent[0]) / recent[0] * 100
+
+    def _recent_range_120s(self, symbol):
+        """Low/high actually traded in the last 120 seconds — used to
+        reject a lowball target that's realistic only against the
+        full 5-min window but hasn't actually traded anywhere near
+        that level recently (the GA's buffer can otherwise compute a
+        price outside what the last couple minutes ever touched)."""
+        hist = self._price_history.get(symbol)
+        if not hist:
+            return None, None
+        cutoff = time.time() - 120
+        recent = [p for ts, p in hist if ts >= cutoff]
+        if len(recent) < 5:
+            return None, None
+        return min(recent), max(recent)
+
+    def evaluate(self, symbol, prices, live_price):
+        """prices: sequence of recent trade prices for `symbol`.
+
+        Pure swing-range trading: rest a limit BUY at the recent swing
+        low, and once filled, rest a limit SELL at the recent swing
+        high. No reactive panic-exit on a momentary trend flip or a
+        single negative headline — those caused whipsaw losses
+        (buy low, sell seconds later on noise, repeat). Take-profit
+        and stop-loss remain as a hard safety net only.
+        """
+        if not self.enabled or live_price is None or live_price <= 0:
+            return
+        self._record_price(symbol, live_price)
+        self._track_fills(symbol)
+        if self._needs_research(symbol):
+            self.research(symbol)
+        if self._on_cooldown(symbol):
+            return
+
+        pos = self.broker.position(symbol)
+        sentiment = self.sentiment_for(symbol)
+        _, swing_high = self._swing_range(symbol)
+        swing_avg = self._swing_average(symbol)
+
+        if pos.shares > 0:
+            unrealized = (live_price - pos.avg_price) * pos.shares
+            trade_age = time.time() - self._open_trade_ts.get(symbol,
+                                                               time.time())
+            trade_too_young = trade_age < self.min_loss_exit_age_sec
+
+            if unrealized >= self.profit_lock_dollars:
+                self._sell_all(symbol, live_price, pos,
+                              reason=f"profit lock +${unrealized:,.2f}")
+                return
+            pct = (live_price - pos.avg_price) / pos.avg_price * 100
+
+            # Never exit at a loss until the trade has had a real
+            # chance to work out (min_loss_exit_age_sec); forced
+            # through once it's stale, overriding stop-loss entirely.
+            if pct < 0:
+                if trade_too_young:
+                    self._maybe_log_status(
+                        symbol, f"holding a {pct:+.2f}% loss — too "
+                                f"young to exit ({trade_age:.0f}s/"
+                                f"{self.min_loss_exit_age_sec}s), "
+                                "waiting for profit or the 300s "
+                                "force-exit window")
+                else:
+                    self._sell_all(symbol, live_price, pos,
+                                  reason=f"300s force-exit at "
+                                         f"{pct:+.2f}%")
+                return
+            if pct >= self.take_profit_pct:
+                self._sell_all(symbol, live_price, pos,
+                              reason=f"TP {pct:+.2f}%")
+                return
+            if swing_high is not None:
+                self._sell_high(symbol, pos, swing_high)
+            else:
+                self._maybe_log_status(
+                    symbol, "holding, not enough swing history for "
+                            "a sell target yet")
+            return
+
+        self.maybe_refresh_weekly_trend(symbol)
+        weekly = self._weekly_trend_for(symbol)
+        weekly_ok = weekly != "down"  # unknown/flat/up all allowed
+
+        min_sentiment = self._min_buy_sentiment()
+        momentum = self._recent_momentum_pct(symbol)
+        momentum_ok = momentum <= self._effective_momentum_guard()
+        if sentiment >= min_sentiment and \
+           self._open_position_count() < self.max_positions and \
+           swing_avg is not None and momentum_ok and weekly_ok:
+            self._buy_low(symbol, live_price, swing_avg, sentiment)
+        else:
+            reasons = []
+            if sentiment < min_sentiment:
+                reasons.append(f"sentiment {sentiment:+d}")
+            if self._open_position_count() >= self.max_positions:
+                reasons.append("max positions reached")
+            if swing_avg is None:
+                reasons.append("not enough swing history")
+            if not momentum_ok:
+                reasons.append(f"already climbing ({momentum:+.2f}% "
+                               f"last 20s)")
+            if not weekly_ok:
+                reasons.append("20-week trend is down")
+            self._maybe_log_status(
+                symbol, "no buy: " + ", ".join(reasons))
+
+    def _maybe_log_status(self, symbol, msg):
+        last = self._last_status_ts.get(symbol, 0)
+        if (time.time() - last) < self.status_interval_sec:
+            return
+        self._last_status_ts[symbol] = time.time()
+        self._note(f"STATUS {symbol}: {msg}")
+
+    def _standing_autobot_order(self, symbol, side):
+        for o in self.broker.acct.orders:
+            if o.symbol == symbol and o.side == side and \
+               o.status == "OPEN" and o.note.startswith("autobot"):
+                return o
+        return None
+
+    def _buy_low(self, symbol, live_price, swing_avg, sentiment):
+        """Rests a limit buy below the 5-min average price — never at
+        the live price, even if the live price is currently low, so it
+        doesn't end up paying whatever the tape happens to show and
+        calling that "the low". The order just sits there and only
+        fills when price actually dips down to it. Re-prices the
+        standing order as the average drifts instead of spamming a
+        fresh one every tick."""
+        cap = round(swing_avg * (1.0 - self._swing_buffer_pct()), 2)
+
+        low_120s, high_120s = self._recent_range_120s(symbol)
+        if low_120s is not None and cap < low_120s:
+            self._maybe_log_status(
+                symbol, f"skipping buy: computed cap ${cap:.2f} is "
+                        f"below the last 120s low ${low_120s:.2f} — "
+                        "unreachable, not a real dip")
+            return
+
+        shares = int(self.trade_dollars // cap)
+        if shares <= 0:
+            return
+        cost = shares * cap
+        committed = sum(
+            o.limit_price * o.shares
+            for o in self.broker.acct.orders
+            if o.status == "OPEN" and o.side == "BUY"
+        )
+        if cost + committed > self.broker.acct.cash:
+            self._maybe_log_status(
+                symbol, f"skipping buy: would need ${cost:,.2f} "
+                        f"(${committed:,.2f} already reserved), "
+                        f"have ${self.broker.acct.cash:,.2f}")
+            return
+
+        existing = self._standing_autobot_order(symbol, "BUY")
+        if existing is not None:
+            drift = abs(cap - existing.limit_price) / existing.limit_price
+            if drift < 0.005:
+                return
+            self.broker.cancel(existing.id)
+
+        try:
+            self.broker.submit_limit(symbol, "BUY", shares, cap,
+                                     note="autobot (lowball)")
+            self._mark_traded(symbol)
+            self._note(f"BUY  {shares} {symbol} limit @ ${cap:.2f} "
+                      f"(5min avg ${swing_avg:.2f}, "
+                      f"sentiment {sentiment:+d})")
+        except ValueError as e:
+            self._mark_traded(symbol)  # back off; don't retry every tick
+            self._maybe_log_status(symbol, f"BUY failed: {e}")
+
+    def _sell_high(self, symbol, pos, swing_high):
+        """Places a limit sell near the top of the recent swing range,
+        where this symbol has tended to regress. Re-prices the
+        standing order as the swing range drifts instead of waiting
+        for it to roll over."""
+        target = round(swing_high * (1.0 - self._swing_buffer_pct()), 2)
+        if target <= pos.avg_price:
+            return  # would lock in a loss; profit-lock/TP/SL handle those
+
+        existing = self._standing_autobot_order(symbol, "SELL")
+        if existing is not None:
+            drift = abs(target - existing.limit_price) / existing.limit_price
+            if drift < 0.005:
+                return
+            self.broker.cancel(existing.id)
+
+        try:
+            self.broker.submit_limit(symbol, "SELL", pos.shares, target,
+                                     note="autobot (highball)")
+            self._mark_traded(symbol)
+            self._note(f"SELL {pos.shares} {symbol} limit @ "
+                      f"${target:.2f} (swing high ${swing_high:.2f})")
+        except ValueError as e:
+            self._note(f"SELL failed {symbol}: {e}")
+
+    def _sell_all(self, symbol, price, pos, reason):
+        self.broker.cancel_autobot_orders(symbol)
+        try:
+            self.broker.submit_limit(symbol, "SELL", pos.shares, price,
+                                     note=f"autobot ({reason})")
+            self._mark_traded(symbol)
+            self._note(f"SELL {pos.shares} {symbol} @ ${price:.2f} "
+                      f"[{reason}]")
+        except ValueError as e:
+            self._note(f"SELL failed {symbol}: {e}")
+
+
+# ---------------------------------------------------------------------
 # Persistence
 # ---------------------------------------------------------------------
 
-def save_state(broker, path=STATE_FILE):
+BOT_CONFIG_FIELDS = (
+    "enabled", "fast", "slow", "trade_dollars", "take_profit_pct",
+    "max_positions", "cooldown_sec", "research_sec", "auto_discover",
+    "discover_sec", "discover_min_sentiment", "swing_window_sec",
+    "aggressiveness", "profit_lock_dollars", "momentum_guard_pct",
+    "min_loss_exit_age_sec",
+)
+
+
+def save_state(broker, path=STATE_FILE, bot=None):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        payload = broker.to_dict()
+        if bot is not None:
+            payload["bot"] = {f: getattr(bot, f) for f in BOT_CONFIG_FIELDS}
         with open(path, "w") as f:
-            json.dump(broker.to_dict(), f, indent=2)
+            json.dump(payload, f, indent=2)
     except Exception as e:
         print(f"[save_state] {e}")
 
 
 def load_state(path=STATE_FILE):
     if not path.exists():
-        return None
+        return None, None
     try:
         with open(path) as f:
-            return Broker.from_dict(json.load(f))
+            payload = json.load(f)
+        broker = Broker.from_dict(payload)
+        bot_config = payload.get("bot")
+        return broker, bot_config
     except Exception as e:
         print(f"[load_state] {e}")
-        return None
+        return None, None
 
 
 # ---------------------------------------------------------------------
@@ -834,11 +1680,15 @@ class MetricCard(tk.Frame):
 # ---------------------------------------------------------------------
 
 class SymbolTab:
+    _open_count = 0  # staggers network fetches across tabs on startup
+
     def __init__(self, app, notebook, symbol):
         self.app = app
         self.symbol = symbol.upper()
         self.prices = deque(maxlen=120)
         self.last_quote = None
+        self._stagger_ms = (SymbolTab._open_count % 12) * 350
+        SymbolTab._open_count += 1
         self.replay_mode = False
         self.replay_bars = []
         self.replay_idx = 0
@@ -945,11 +1795,17 @@ class SymbolTab:
         self._build_alerts_panel(right)
         self._build_safety_panel(right)
 
-        self.frame.update_idletasks()
-        try:
-            horizontal.sash_place(0, 880, 0)
-        except tk.TclError:
-            pass
+        def _place_sash():
+            try:
+                horizontal.sash_place(0, 880, 0)
+            except tk.TclError:
+                pass
+        # Deferred instead of an immediate update_idletasks(): forcing
+        # a full synchronous layout pass per tab was the dominant cost
+        # when opening many symbols at startup (confirmed via profiler
+        # — not network I/O, not matplotlib). after_idle lets Tk batch
+        # this with its normal event-loop layout pass instead.
+        self.frame.after_idle(_place_sash)
 
         orders_block = tk.Frame(content, bg=COLORS["bg"], height=260)
         orders_block.pack(fill="x", padx=10, pady=(8, 0))
@@ -961,6 +1817,16 @@ class SymbolTab:
             style="TLabelframe")
         orders_panel.pack(fill="both", expand=True)
         self._build_orders_table(orders_panel)
+
+        history_block = tk.Frame(content, bg=COLORS["bg"], height=380)
+        history_block.pack(fill="x", padx=10, pady=(8, 0))
+        history_block.pack_propagate(False)
+
+        history_panel = ttk.Labelframe(
+            history_block, text=f" Price History — {self.symbol} ",
+            style="TLabelframe")
+        history_panel.pack(fill="both", expand=True)
+        self._build_history_panel(history_panel)
 
         news_block = tk.Frame(content, bg=COLORS["bg"], height=260)
         news_block.pack(fill="x", padx=10, pady=(8, 12))
@@ -981,7 +1847,7 @@ class SymbolTab:
             style="Dim.TLabel", font=FONT_SMALL)
         self.news_header.pack(anchor="w", padx=4, pady=(2, 6))
 
-        self.frame.after(200, self.refresh_news)
+        self.frame.after(200 + self._stagger_ms, self.refresh_news)
 
     # ----------------------------------------------------------------
     def _build_book_panel(self, parent):
@@ -1258,15 +2124,111 @@ class SymbolTab:
                 return
 
     def _style_axes(self):
-        self.ax.set_facecolor(COLORS["panel"])
-        self.figure.patch.set_facecolor(COLORS["panel"])
-        for spine in self.ax.spines.values():
-            spine.set_color(COLORS["border"])
-        self.ax.tick_params(colors=COLORS["fg_dim"], labelsize=8)
-        self.ax.xaxis.label.set_color(COLORS["fg_dim"])
-        self.ax.yaxis.label.set_color(COLORS["fg_dim"])
-        self.ax.title.set_color(COLORS["fg"])
-        self.ax.grid(True, alpha=0.15, color=COLORS["grid"])
+        style_chart_axes(self.ax, self.figure)
+
+    # ----------------------------------------------------------------
+    def _build_history_panel(self, parent):
+        """Builds two sub-tabs (1 Year / All-Time) with no matplotlib
+        figure, canvas, or network request until the user actually
+        opens that sub-tab. With many symbol tabs open, eagerly
+        building ~2 extra Figures per symbol was most of the startup
+        cost — this keeps tab-open instant and fully decouples chart
+        rendering from data loading."""
+        nb = ttk.Notebook(parent)
+        nb.pack(fill="both", expand=True, padx=8, pady=8)
+
+        self._history_cache = {}   # tab key -> True once loaded
+        self._history_axes = {}    # tab key -> (figure, ax, canvas)
+        self._history_frames = {}  # tab key -> placeholder tk.Frame
+
+        for key, label in (("1y", "1 Year"), ("max", "All-Time")):
+            tab = ttk.Frame(nb, style="Panel.TFrame")
+            nb.add(tab, text=f"  {label}  ")
+            placeholder = tk.Label(
+                tab, text="Click to load chart…", bg=COLORS["panel"],
+                fg=COLORS["fg_dim"], font=FONT_SMALL, cursor="hand2")
+            placeholder.pack(fill="both", expand=True, padx=6, pady=6)
+            self._history_frames[key] = (tab, placeholder)
+
+        def on_tab_changed(event):
+            idx = nb.index(nb.select())
+            key = ("1y", "max")[idx]
+            if key not in self._history_cache:
+                self._start_history_load(key)
+
+        nb.bind("<<NotebookTabChanged>>", on_tab_changed)
+
+    def _start_history_load(self, key):
+        self._history_cache[key] = True
+        tab, placeholder = self._history_frames[key]
+        placeholder.destroy()
+
+        figure = Figure(figsize=(8, 3.2), dpi=100,
+                        facecolor=COLORS["panel"])
+        ax = figure.add_subplot(111)
+        style_chart_axes(ax, figure)
+        canvas = FigureCanvasTkAgg(figure, master=tab)
+        canvas.get_tk_widget().configure(bg=COLORS["panel"],
+                                         highlightthickness=0)
+        canvas.get_tk_widget().pack(fill="both", expand=True,
+                                    padx=6, pady=6)
+        self._history_axes[key] = (figure, ax, canvas)
+        ax.text(0.5, 0.5, "Loading…", ha="center", va="center",
+               color=COLORS["fg_dim"], transform=ax.transAxes)
+        canvas.draw_idle()
+
+        threading.Thread(target=self._load_history, args=(key,),
+                         daemon=True).start()
+
+    def _load_history(self, key):
+        range_ = "1y" if key == "1y" else "max"
+        interval = "1d" if key == "1y" else "1wk"
+        try:
+            r = self.app.market.session.get(
+                MarketData.CHART_URL.format(symbol=self.symbol),
+                params={"range": range_, "interval": interval},
+                timeout=15,
+            )
+            r.raise_for_status()
+            payload = r.json()
+            result = payload.get("chart", {}).get("result")
+            if not result:
+                raise RuntimeError("no data")
+            quote = result[0]["indicators"]["quote"][0]
+            stamps = result[0].get("timestamp", [])
+            closes = quote.get("close", [])
+            pairs = [(t, c) for t, c in zip(stamps, closes)
+                    if c is not None]
+            if not pairs:
+                raise RuntimeError("no closes")
+        except Exception as e:
+            self.app._safe_after(self._render_history_error, key, str(e))
+            return
+        self.app._safe_after(self._render_history, key, pairs)
+
+    def _render_history_error(self, key, msg):
+        figure, ax, canvas = self._history_axes[key]
+        ax.clear()
+        style_chart_axes(ax, figure)
+        ax.text(0.5, 0.5, f"Unavailable: {msg}", ha="center", va="center",
+               color=COLORS["fg_dim"], transform=ax.transAxes,
+               fontsize=9, wrap=True)
+        canvas.draw_idle()
+
+    def _render_history(self, key, pairs):
+        figure, ax, canvas = self._history_axes[key]
+        ax.clear()
+        style_chart_axes(ax, figure)
+        times = [datetime.fromtimestamp(t) for t, _ in pairs]
+        closes = [c for _, c in pairs]
+        ax.plot(times, closes, linewidth=1.4, color=COLORS["accent"])
+        ax.fill_between(times, closes, min(closes),
+                        color=COLORS["accent"], alpha=0.08)
+        label = "Past year" if key == "1y" else "Full available history"
+        ax.set_title(f"{self.symbol}  ·  {label}", color=COLORS["fg"],
+                     fontsize=10, loc="left")
+        figure.autofmt_xdate()
+        canvas.draw_idle()
 
     # ----------------------------------------------------------------
     def _fill_buy_with_bid(self):
@@ -1512,6 +2474,7 @@ class SymbolTab:
         self.app.last_prices[self.symbol] = px
         self.app.broker.process(self.symbol, px)
         self.app.check_alerts(self.symbol, px)
+        self.prices.append(px)
 
     def _render_tick(self, force_chart=False):
         if self.ticker is None:
@@ -1630,6 +2593,20 @@ class SymbolTab:
         self._style_axes()
         values = list(self.prices)
         xs = range(len(values))
+
+        segments = find_trend_segments(values)
+        if segments:
+            margins = [m for _, _, m in segments]
+            lo_m, hi_m = min(margins), max(margins)
+            spread = hi_m - lo_m
+            vmin, vmax = min(values), max(values)
+            for a, b, pct in segments:
+                rank = (pct - lo_m) / spread if spread > 1e-9 else 1.0
+                color = COLORS["up"] if rank >= 0.5 else COLORS["down"]
+                alpha = 0.06 + 0.14 * rank
+                self.ax.axvspan(a, b, ymin=0, ymax=1,
+                               color=color, alpha=alpha, lw=0)
+
         self.ax.fill_between(xs, values, min(values),
                              color=COLORS["accent"], alpha=0.10)
         self.ax.plot(xs, values, linewidth=1.8, color=COLORS["accent"])
@@ -1766,7 +2743,14 @@ class DashboardTab:
         self._build()
 
     def _build(self):
-        top = ttk.Frame(self.frame, style="TFrame",
+        outer_scroll = ScrollFrame(self.frame, bg=COLORS["bg"])
+        outer_scroll.pack(fill="both", expand=True)
+        content = outer_scroll.inner
+        content.configure(style="TFrame")
+
+        self._build_bot_panel(content)
+
+        top = ttk.Frame(content, style="TFrame",
                         padding=(14, 12, 14, 6))
         top.pack(fill="x")
         for i in range(4):
@@ -1783,7 +2767,7 @@ class DashboardTab:
                                       accent=COLORS["accent_alt"])
         self.card_profit.grid(row=0, column=3, sticky="nsew", padx=(6, 0))
 
-        second = ttk.Frame(self.frame, style="TFrame",
+        second = ttk.Frame(content, style="TFrame",
                            padding=(14, 0, 14, 6))
         second.pack(fill="x")
         for i in range(4):
@@ -1799,10 +2783,14 @@ class DashboardTab:
         self.card_unreal = MetricCard(second, "Unrealized P/L")
         self.card_unreal.grid(row=0, column=3, sticky="nsew", padx=(6, 0))
 
-        body = tk.PanedWindow(self.frame, orient="vertical",
+        body_wrap = tk.Frame(content, bg=COLORS["bg"], height=680)
+        body_wrap.pack(fill="x", padx=14, pady=(0, 12))
+        body_wrap.pack_propagate(False)
+
+        body = tk.PanedWindow(body_wrap, orient="vertical",
                               bg=COLORS["bg"], sashwidth=6,
                               sashrelief="flat", borderwidth=0, bd=0)
-        body.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        body.pack(fill="both", expand=True)
 
         pending_panel = ttk.Labelframe(
             body,
@@ -1910,6 +2898,198 @@ class DashboardTab:
                     self.app.refresh_all_views(force=True)
                     self.app.persist()
                 return
+
+    # ----------------------------------------------------------------
+    def _build_bot_panel(self, parent):
+        bot = self.app.bot
+        panel = ttk.Labelframe(parent, text=" Auto-Trader Bot ",
+                               style="TLabelframe")
+        panel.pack(fill="x", padx=14, pady=(12, 0))
+
+        row = tk.Frame(panel, bg=COLORS["panel"])
+        row.pack(fill="x", padx=10, pady=(8, 4))
+
+        self.bot_status_lbl = tk.Label(
+            row, text="● OFF", bg=COLORS["panel"], fg=COLORS["fg_dim"],
+            font=(FONT, 10, "bold"))
+        self.bot_status_lbl.pack(side="left", padx=(2, 14))
+
+        self.bot_toggle_btn = ttk.Button(
+            row, text="▶ START BOT", style="Buy.TButton",
+            command=self._toggle_bot)
+        self.bot_toggle_btn.pack(side="left")
+
+        params = tk.Frame(row, bg=COLORS["panel"])
+        params.pack(side="left", padx=20)
+
+        tk.Label(params, text="Trade size $", bg=COLORS["panel"],
+                 fg=COLORS["fg_dim"], font=FONT_SMALL
+                 ).grid(row=0, column=0, padx=(0, 4))
+        self.bot_size_var = tk.StringVar(value=str(int(bot.trade_dollars)))
+        ttk.Entry(params, textvariable=self.bot_size_var, width=8
+                 ).grid(row=0, column=1, padx=(0, 14))
+
+        tk.Label(params, text="Take profit %", bg=COLORS["panel"],
+                 fg=COLORS["fg_dim"], font=FONT_SMALL
+                 ).grid(row=0, column=2, padx=(0, 4))
+        self.bot_tp_var = tk.StringVar(value=str(bot.take_profit_pct))
+        ttk.Entry(params, textvariable=self.bot_tp_var, width=6
+                 ).grid(row=0, column=3, padx=(0, 14))
+
+        tk.Label(params, text="Stop loss %", bg=COLORS["panel"],
+                 fg=COLORS["fg_dim"], font=FONT_SMALL
+                 ).grid(row=0, column=4, padx=(0, 4))
+        self.bot_sl_var = tk.StringVar(value=str(bot.stop_loss_pct))
+        ttk.Entry(params, textvariable=self.bot_sl_var, width=6
+                 ).grid(row=0, column=5, padx=(0, 14))
+
+        tk.Label(params, text="Max positions", bg=COLORS["panel"],
+                 fg=COLORS["fg_dim"], font=FONT_SMALL
+                 ).grid(row=0, column=6, padx=(0, 4))
+        self.bot_maxpos_var = tk.StringVar(value=str(bot.max_positions))
+        ttk.Entry(params, textvariable=self.bot_maxpos_var, width=4
+                 ).grid(row=0, column=7)
+
+        tk.Label(params, text="Aggressiveness", bg=COLORS["panel"],
+                 fg=COLORS["fg_dim"], font=FONT_SMALL
+                 ).grid(row=0, column=8, padx=(14, 4))
+        self.bot_aggr_var = tk.DoubleVar(value=bot.aggressiveness)
+        self.bot_aggr_scale = ttk.Scale(
+            params, from_=0.0, to=1.0, orient="horizontal",
+            variable=self.bot_aggr_var, length=90,
+            command=self._on_aggr_drag)
+        self.bot_aggr_scale.grid(row=0, column=9)
+        self.bot_aggr_lbl = tk.Label(
+            params, text=f"{bot.aggressiveness:.1f}", bg=COLORS["panel"],
+            fg=COLORS["fg"], font=FONT_SMALL, width=3)
+        self.bot_aggr_lbl.grid(row=0, column=10, padx=(4, 0))
+
+        ttk.Button(row, text="APPLY", command=self._apply_bot_params
+                  ).pack(side="left", padx=(14, 0))
+        ttk.Button(row, text="⚡ AGGRESSIVE", style="Danger.TButton",
+                  command=self._set_aggressive
+                  ).pack(side="left", padx=(8, 0))
+
+        row2 = tk.Frame(panel, bg=COLORS["panel"])
+        row2.pack(fill="x", padx=10, pady=(0, 4))
+        tk.Label(row2, text="Profit lock $", bg=COLORS["panel"],
+                 fg=COLORS["fg_dim"], font=FONT_SMALL
+                 ).pack(side="left", padx=(2, 4))
+        self.bot_profitlock_var = tk.StringVar(
+            value=str(bot.profit_lock_dollars))
+        ttk.Entry(row2, textvariable=self.bot_profitlock_var, width=6
+                 ).pack(side="left", padx=(0, 4))
+        tk.Label(row2, text="— sells the whole position the instant "
+                            "unrealized profit reaches this many "
+                            "dollars.",
+                 bg=COLORS["panel"], fg=COLORS["fg_dim"], font=FONT_SMALL
+                 ).pack(side="left")
+
+        self.bot_discover_var = tk.BooleanVar(value=bot.auto_discover)
+        ttk.Checkbutton(
+            row, text="Auto-discover new symbols",
+            variable=self.bot_discover_var,
+            command=self._toggle_discover
+        ).pack(side="left", padx=(14, 0))
+
+        tk.Label(panel, text="Strategy: pure swing-range "
+                             f"(last {bot.swing_window_sec // 60}min) "
+                             "trading — rests a BUY below the 5-min "
+                             "average price (skipped if price is "
+                             "already climbing fast), and once "
+                             "filled, rests a SELL near the recent "
+                             "swing high. Sells immediately on a "
+                             "profit-lock amount or a hard "
+                             "take-profit/stop-loss; panic-sells at "
+                             "the best price seen in the last 60s if "
+                             "the trade is flat/negative. Nudged by "
+                             "Yahoo headline sentiment. Watches open "
+                             "symbol tabs, and (if auto-discover is "
+                             "on) scans Yahoo's trending tickers "
+                             f"every {bot.discover_sec}s, researches "
+                             "their headlines, and opens + trades "
+                             "any with clearly bullish sentiment.",
+                 bg=COLORS["panel"], fg=COLORS["fg_dim"], font=FONT_SMALL,
+                 wraplength=1000,
+                 justify="left").pack(anchor="w", padx=12, pady=(0, 6))
+
+        log_wrap = tk.Frame(panel, bg=COLORS["panel"], height=120)
+        log_wrap.pack(fill="x", padx=10, pady=(0, 10))
+        log_wrap.pack_propagate(False)
+        self.bot_log_text = tk.Text(
+            log_wrap, bg=COLORS["bg_alt"], fg=COLORS["fg"],
+            font=FONT_MONO_M, wrap="none", relief="flat",
+            borderwidth=0, state="disabled")
+        self.bot_log_text.pack(side="left", fill="both", expand=True)
+        log_vsb = ttk.Scrollbar(log_wrap, orient="vertical",
+                                command=self.bot_log_text.yview)
+        self.bot_log_text.configure(yscrollcommand=log_vsb.set)
+        log_vsb.pack(side="right", fill="y")
+
+    def _toggle_bot(self):
+        bot = self.app.bot
+        bot.enabled = not bot.enabled
+        if bot.enabled:
+            self.bot_toggle_btn.configure(text="■ STOP BOT",
+                                          style="Danger.TButton")
+            bot._note("Bot ENABLED — scanning open symbol tabs.")
+        else:
+            self.bot_toggle_btn.configure(text="▶ START BOT",
+                                          style="Buy.TButton")
+            bot._note("Bot DISABLED.")
+        self.refresh_bot_panel()
+        self.app.persist()
+
+    def _on_aggr_drag(self, value):
+        self.bot_aggr_lbl.configure(text=f"{float(value):.1f}")
+
+    def _set_aggressive(self):
+        self.bot_aggr_var.set(0.9)
+        self.bot_aggr_lbl.configure(text="0.9")
+        self._apply_bot_params()
+
+    def _apply_bot_params(self):
+        bot = self.app.bot
+        try:
+            bot.trade_dollars = max(1.0, float(self.bot_size_var.get()))
+            bot.take_profit_pct = float(self.bot_tp_var.get())
+            bot.stop_loss_pct = float(self.bot_sl_var.get())
+            bot.max_positions = max(1, int(self.bot_maxpos_var.get()))
+            bot.aggressiveness = max(0.0, min(1.0, self.bot_aggr_var.get()))
+            bot.profit_lock_dollars = max(
+                0.01, float(self.bot_profitlock_var.get()))
+            bot._note(f"Params updated: ${bot.trade_dollars:.0f}/trade, "
+                     f"TP {bot.take_profit_pct:+.1f}%, "
+                     f"SL {bot.stop_loss_pct:+.1f}%, "
+                     f"profit lock ${bot.profit_lock_dollars:.2f}, "
+                     f"max {bot.max_positions} positions, "
+                     f"aggressiveness {bot.aggressiveness:.1f} "
+                     f"(cooldown {bot._effective_cooldown():.0f}s, "
+                     f"swing buffer {bot._swing_buffer_pct()*100:.2f}%).")
+            self.app.persist()
+        except ValueError:
+            messagebox.showerror("Auto-Trader Bot",
+                                 "Enter valid numbers for bot parameters.")
+
+    def _toggle_discover(self):
+        bot = self.app.bot
+        bot.auto_discover = self.bot_discover_var.get()
+        bot._note("Auto-discover " +
+                 ("ENABLED." if bot.auto_discover else "DISABLED."))
+        self.app.persist()
+
+    def refresh_bot_panel(self):
+        bot = self.app.bot
+        if bot.enabled:
+            self.bot_status_lbl.configure(text="● RUNNING",
+                                          fg=COLORS["up"])
+        else:
+            self.bot_status_lbl.configure(text="● OFF",
+                                          fg=COLORS["fg_dim"])
+        self.bot_log_text.configure(state="normal")
+        self.bot_log_text.delete("1.0", "end")
+        self.bot_log_text.insert("1.0", "\n".join(bot.log))
+        self.bot_log_text.configure(state="disabled")
 
     def refresh(self, prices):
         b = self.app.broker
@@ -2063,7 +3243,7 @@ class TradingApp:
         self.market = MarketData()
         self.use_persist = use_persist
 
-        broker = load_state() if use_persist else None
+        broker, bot_config = load_state() if use_persist else (None, None)
         self.broker = broker or Broker(cash)
         if broker is None and cash:
             self.broker.accounts["default"].cash = cash
@@ -2081,26 +3261,50 @@ class TradingApp:
                                         daemon=True)
         self._worker.start()
 
+        self.bot = AutoTraderBot(self)
+        if bot_config:
+            for field in BOT_CONFIG_FIELDS:
+                if field in bot_config:
+                    setattr(self.bot, field, bot_config[field])
+
         self.root.title("E*TRADE Real-Time Sandbox  ·  Pro")
-        self.root.geometry("1620x1020")
-        self.root.minsize(1200, 800)
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        win_w = min(1620, screen_w - 40)
+        win_h = min(1020, screen_h - 80)
+        self.root.geometry(f"{win_w}x{win_h}+0+0")
+        self.root.minsize(min(1000, win_w), min(650, win_h))
         self.root.configure(bg=COLORS["bg"])
 
         self._configure_style()
         self._build_ui()
+        self.bot.on_update = self.dashboard.refresh_bot_panel
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
-        for sym in symbols:
-            self.open_symbol(sym)
-
-        for sym in self.broker.acct.positions:
-            if sym not in self.tabs:
-                self.open_symbol(sym)
+        pending = list(symbols) + [
+            sym for sym in self.broker.acct.positions
+            if sym not in symbols
+        ]
+        self._open_symbols_staggered(pending, select_first=True)
 
         self._live_tick()
         self._quote_poll()
         self._dashboard_tick()
+
+    def _open_symbols_staggered(self, pending, select_first=False):
+        """Opens startup symbol tabs one per event-loop tick instead
+        of all in one call stack — each SymbolTab build is a real
+        (profiler-confirmed) chunk of synchronous Tk layout work, so
+        building 16 back-to-back froze the UI during the whole burst.
+        This keeps the window responsive and shows the first tab
+        immediately instead of after every tab has been built."""
+        if not pending:
+            return
+        sym = pending.pop(0)
+        if sym not in self.tabs:
+            self.open_symbol(sym, select=select_first)
+        self.root.after(30, lambda: self._open_symbols_staggered(pending))
 
     # ----------------------------------------------------------------
     def _configure_style(self):
@@ -2318,16 +3522,18 @@ class TradingApp:
         if raw in self.tabs:
             self.notebook.select(self.tabs[raw].frame)
 
-    def open_symbol(self, symbol):
+    def open_symbol(self, symbol, select=True):
         symbol = symbol.strip().upper()
         if not symbol:
             return
         if symbol in self.tabs:
-            self.notebook.select(self.tabs[symbol].frame)
+            if select:
+                self.notebook.select(self.tabs[symbol].frame)
             return
         tab = SymbolTab(self, self.notebook, symbol)
         self.tabs[symbol] = tab
-        self.notebook.select(tab.frame)
+        if select:
+            self.notebook.select(tab.frame)
         self._request_quote(symbol, full=True)
 
     def close_current_tab(self):
@@ -2621,7 +3827,27 @@ class TradingApp:
         if not self.running:
             return
         self.dashboard.refresh(self.last_prices)
+        self._run_bot()
         self.root.after(DASHBOARD_HZ_MS, self._dashboard_tick)
+
+    def _run_bot(self):
+        if not self.bot.enabled:
+            return
+        self.bot.maybe_discover()
+        changed = False
+        for symbol, tab in list(self.tabs.items()):
+            live_price = self.last_prices.get(symbol)
+            if live_price is None:
+                continue
+            self.bot.evaluate(symbol, tab.prices, live_price)
+        for symbol, pos in self.broker.acct.positions.items():
+            price = self.last_prices.get(symbol)
+            if price is not None:
+                changed = self.broker.process(symbol, price) or changed
+        if changed:
+            self.refresh_all_views(force=True)
+            self.persist()
+        self.dashboard.refresh_bot_panel()
 
     # ----------------------------------------------------------------
     def _deliver(self, symbol, data):
@@ -2656,7 +3882,7 @@ class TradingApp:
 
     def persist(self):
         if self.use_persist:
-            save_state(self.broker)
+            save_state(self.broker, bot=self.bot)
 
     def close(self):
         # 1) Tell every loop to stop scheduling new work.
