@@ -2,6 +2,7 @@
 #include "brokers/BrokerInterface.h"
 #include "market/MarketData.h"
 #include "market/MarketCache.h"
+#include "core/DecisionManager.h"
 #include "autotrader_bot.h"
 #include <deque>
 #include <map>
@@ -50,7 +51,7 @@ struct SymbolState {
 class UiApp {
 public:
     UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot,
-         MarketCache& market_cache);
+         MarketCache& market_cache, DecisionManager& decisions);
 
     void openSymbol(const std::string& symbol, bool select);
     std::set<std::string> openSymbols();
@@ -67,6 +68,7 @@ private:
     MarketData& market_;
     AutoTraderBot& bot_;
     MarketCache& market_cache_;
+    DecisionManager& decisions_;
 
     std::map<std::string, SymbolState> symbols_;
     std::map<std::string, double> last_prices_;
@@ -80,6 +82,7 @@ private:
     void drawDashboard();
     void drawSymbolTab(SymbolState& s);
     void drawPriceChart(const SymbolState& s, float height);
+    void drawSignalTable(const std::string& symbol);
     void drawHistoryChart(const std::vector<Bar>& bars, const char* label, float height);
     void drawBotPanel();
 };

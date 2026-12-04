@@ -49,8 +49,9 @@ double LiveTicker::tick() {
 }
 
 UiApp::UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot,
-            MarketCache& market_cache)
-    : broker_(broker), market_(market), bot_(bot), market_cache_(market_cache) {
+            MarketCache& market_cache, DecisionManager& decisions)
+    : broker_(broker), market_(market), bot_(bot), market_cache_(market_cache),
+      decisions_(decisions) {
     bot_.open_symbol_cb = [this](const std::string& sym, bool select) {
         postToMainThread([this, sym, select]() { openSymbol(sym, select); });
     };
@@ -398,6 +399,54 @@ void UiApp::drawDashboard() {
     }
 }
 
+void UiApp::drawSignalTable(const std::string& symbol) {
+    // Phase 5 UI: every registered strategy's current opinion on this
+    // symbol, plus what the DecisionManager actually did with them --
+    // the roadmap's example table (Momentum Buy/82, VWAP Buy/76, ...)
+    // made concrete. With one strategy in the system today this is a
+    // table of one row, but the column layout and coordinator-summary
+    // line are already correct for when Phase 4's other strategies
+    // are added.
+    auto signals = decisions_.lastSignalsFor(symbol);
+    ImGui::BeginChild("signal_table", ImVec2(0, 110), true);
+    ImGui::TextColored(Theme::AccentAlt, "Strategy Signals");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(min confidence to act: %.0f)", decisions_.minConfidence());
+
+    if (signals.empty()) {
+        ImGui::TextDisabled("No signals submitted yet for this symbol.");
+    } else if (ImGui::BeginTable("signals", 5,
+                                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Strategy");
+        ImGui::TableSetupColumn("Signal");
+        ImGui::TableSetupColumn("Confidence");
+        ImGui::TableSetupColumn("Target");
+        ImGui::TableSetupColumn("Reason");
+        ImGui::TableHeadersRow();
+        for (auto& sig : signals) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(sig.strategy_name.c_str());
+            ImGui::TableNextColumn();
+            ImVec4 col = sig.action == SignalAction::Buy ? Theme::Up :
+                        sig.action == SignalAction::Sell ? Theme::Down : Theme::FgDim;
+            ImGui::TextColored(col, "%s", toString(sig.action));
+            ImGui::TableNextColumn();
+            ImGui::Text("%.0f", sig.confidence);
+            ImGui::TableNextColumn();
+            if (sig.action != SignalAction::Hold) {
+                ImGui::Text("$%.2f", sig.target_price);
+            } else {
+                ImGui::TextDisabled("-");
+            }
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", sig.reason.c_str());
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndChild();
+}
+
 void UiApp::drawPriceChart(const SymbolState& s, float height) {
     ImVec2 avail = ImGui::GetContentRegionAvail();
     ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -590,6 +639,8 @@ void UiApp::drawSymbolTab(SymbolState& s) {
     ImGui::Separator();
     ImGui::Text("GA: %s", bot_.tuner.summary().c_str());
     ImGui::EndChild();
+
+    drawSignalTable(s.symbol);
 
     drawPriceChart(s, 300);
 

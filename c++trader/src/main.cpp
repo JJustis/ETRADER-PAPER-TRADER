@@ -47,7 +47,7 @@ int main() {
     MarketCache marketCache(90.0); // 90s max anchor age before data is stale
     DecisionManager decisions(50.0); // min confidence floor to act on a signal
     AutoTraderBot bot(broker, market, marketCache, decisions);
-    UiApp app(broker, market, bot, marketCache);
+    UiApp app(broker, market, bot, marketCache, decisions);
 
     // Open a couple of default symbols so there's something to watch
     // immediately, matching the Python app's default startup symbols.
