@@ -1,0 +1,77 @@
+#pragma once
+#include "broker.h"
+#include "market_data.h"
+#include "autotrader_bot.h"
+#include <deque>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+#include <random>
+
+// A simulated live-price ticker, ported from LiveTicker in
+// paperyahootraderfinal.py — drifts a synthetic price around an
+// anchor (the last real Yahoo quote) so the UI has something to
+// render between real quote polls, same as the original app.
+struct LiveTicker {
+    double anchor_price = 0, anchor_change = 0, price = 0, prev_close = 0;
+    double band = 0.01, step = 0.0002, drift = 0;
+    bool paused = false;
+    std::mt19937 rng{std::random_device{}()};
+
+    void setAnchor(double p, double change);
+    double tick();
+    double changeVal() const { return price - prev_close; }
+    double pct() const { return prev_close != 0 ? changeVal() / prev_close * 100.0 : 0.0; }
+};
+
+struct SymbolState {
+    std::string symbol;
+    LiveTicker ticker;
+    std::deque<double> prices; // capped, for chart + bot SMA/avg input
+    double last_price = 0;
+    bool has_quote = false;
+    std::vector<NewsItem> news;
+    double last_news_fetch = 0;
+    bool news_fetch_in_flight = false;
+
+    // History sub-view (1y/all-time), lazy-loaded on tab open.
+    std::vector<Bar> history_1y, history_max;
+    bool history_1y_loaded = false, history_max_loaded = false;
+    bool history_1y_loading = false, history_max_loading = false;
+};
+
+class UiApp {
+public:
+    UiApp(Broker& broker, MarketData& market, AutoTraderBot& bot);
+
+    void openSymbol(const std::string& symbol, bool select);
+    std::set<std::string> openSymbols();
+
+    // Called once per frame from main.cpp's render loop.
+    void draw();
+
+    // Drives price ticks + bot evaluation on a wall-clock cadence,
+    // called once per frame (frame time used as the tick delta).
+    void tick(double dt);
+
+private:
+    Broker& broker_;
+    MarketData& market_;
+    AutoTraderBot& bot_;
+
+    std::map<std::string, SymbolState> symbols_;
+    std::map<std::string, double> last_prices_;
+    std::string selected_symbol_;
+    bool show_dashboard_ = true;
+    char lookup_buf_[32] = "";
+
+    double live_tick_accum_ = 0, bot_tick_accum_ = 0, quote_poll_accum_ = 0;
+
+    void requestQuote(const std::string& symbol, bool full);
+    void drawDashboard();
+    void drawSymbolTab(SymbolState& s);
+    void drawPriceChart(const SymbolState& s, float height);
+    void drawHistoryChart(const std::vector<Bar>& bars, const char* label, float height);
+    void drawBotPanel();
+};

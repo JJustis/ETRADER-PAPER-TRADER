@@ -1,0 +1,108 @@
+#pragma once
+#include "broker.h"
+#include "market_data.h"
+#include "genetic_tuner.h"
+#include <deque>
+#include <map>
+#include <set>
+#include <string>
+#include <functional>
+#include <mutex>
+
+// Pure swing-range trading, ported from AutoTraderBot in
+// paperyahootraderfinal.py:
+//  - Rests a limit BUY below the 5-min average price (never at the
+//    live price), rejected if unreachable against the last 120s of
+//    real trades.
+//  - Rests a limit SELL near the recent swing high while holding.
+//  - Never exits at a loss until the position is >= min_loss_exit_age_sec
+//    old; then force-exits regardless of P/L.
+//  - Profit-lock: sells immediately once unrealized P/L hits a dollar
+//    threshold.
+//  - 20-week trend gate blocks new buys when the long-term trend is down.
+//  - Headline sentiment (keyword scan, cached per-symbol) nudges entries.
+//  - GeneticTuner evolves buffer/cooldown/momentum-guard from real P/L.
+class AutoTraderBot {
+public:
+    AutoTraderBot(Broker& broker, MarketData& market);
+
+    bool enabled = false;
+    double trade_dollars = 1000.0;
+    double take_profit_pct = 3.0;
+    int max_positions = 5;
+    double cooldown_sec = 30.0;
+    double research_sec = 90.0;
+    bool auto_discover = true;
+    double discover_sec = 120.0;
+    int discover_min_sentiment = 2;
+    double swing_window_sec = 300.0;
+    double aggressiveness = 0.3;
+    double profit_lock_dollars = 5.0;
+    double min_loss_exit_age_sec = 300.0;
+
+    std::deque<std::string> log; // newest first, capped
+    std::function<void()> on_update;
+    std::function<void(const std::string&, bool select)> open_symbol_cb;
+    std::function<std::set<std::string>()> open_symbols_cb;
+
+    GeneticTuner tuner;
+
+    // Call once per tick per watched symbol with its live price.
+    void evaluate(const std::string& symbol, double live_price);
+    void maybeDiscover();
+
+    std::map<std::string, int> sentimentScores() const { return sentiment_score_; }
+
+private:
+    Broker& broker_;
+    MarketData& market_;
+    std::mutex mu_; // guards shared maps touched by background threads
+
+    std::map<std::string, double> last_trade_ts_;
+    std::map<std::string, double> last_research_ts_;
+    std::map<std::string, int> sentiment_score_;
+    std::map<std::string, std::string> sentiment_headline_;
+    std::map<std::string, std::set<std::string>> seen_headlines_;
+    std::map<std::string, std::deque<std::pair<double,double>>> price_history_; // ts, price
+    std::map<std::string, double> open_trade_ts_;
+    std::map<std::string, std::string> weekly_trend_; // "up"|"down"|"flat"
+    std::map<std::string, double> weekly_trend_ts_;
+    std::set<std::string> weekly_fetching_;
+    double last_discover_ts_ = 0.0;
+    bool discovering_ = false;
+    std::map<std::string, double> last_status_ts_;
+    double status_interval_sec_ = 60.0;
+
+    void note(const std::string& msg);
+    bool onCooldown(const std::string& symbol);
+    void markTraded(const std::string& symbol);
+    int openPositionCount();
+
+    double effectiveCooldown() const;
+    double swingBufferPct() const;
+    double effectiveMomentumGuard() const;
+    int minBuySentiment() const;
+
+    bool needsResearch(const std::string& symbol);
+    void research(const std::string& symbol); // spawns background thread
+    void scoreHeadlines(const std::string& symbol, const std::vector<NewsItem>& items);
+
+    void recordPrice(const std::string& symbol, double price);
+    std::vector<double> windowedPrices(const std::string& symbol);
+    bool swingRange(const std::string& symbol, double& low, double& high);
+    bool swingAverage(const std::string& symbol, double& avg);
+    double recentMomentumPct(const std::string& symbol, double lookback_sec = 20.0);
+    bool recentRange120s(const std::string& symbol, double& low, double& high);
+
+    bool needsWeeklyRefresh(const std::string& symbol);
+    void maybeRefreshWeeklyTrend(const std::string& symbol);
+    std::string weeklyTrendFor(const std::string& symbol);
+
+    void maybeLogStatus(const std::string& symbol, const std::string& msg);
+    void trackFills(const std::string& symbol);
+
+    void buyLow(const std::string& symbol, double live_price, double swing_avg, int sentiment);
+    void sellHigh(const std::string& symbol, Position pos, double swing_high);
+    void sellAll(const std::string& symbol, double price, Position pos, const std::string& reason);
+    bool standingAutobotOrder(const std::string& symbol, const std::string& side, Order*& out);
+};

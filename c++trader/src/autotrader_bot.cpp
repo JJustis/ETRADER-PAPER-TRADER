@@ -1,0 +1,606 @@
+#include "autotrader_bot.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
+#include <thread>
+#include <cctype>
+
+namespace {
+double nowTs() {
+    return std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+std::string hhmmss() {
+    auto t = std::time(nullptr);
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", std::localtime(&t));
+    return buf;
+}
+std::string toLower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+const char* POS_WORDS[] = {"beat", "beats", "surge", "soar", "jump", "rally",
+    "upgrade", "record", "growth", "strong", "profit", "win", "gain",
+    "bullish", "outperform", "raises"};
+const char* NEG_WORDS[] = {"miss", "misses", "plunge", "slump", "fall", "falls",
+    "downgrade", "lawsuit", "probe", "cut", "layoff", "weak", "loss",
+    "bearish", "underperform", "fraud", "recall", "crash", "slash"};
+
+int scoreTitle(const std::string& titleLower) {
+    int s = 0;
+    for (auto w : POS_WORDS) if (titleLower.find(w) != std::string::npos) ++s;
+    for (auto w : NEG_WORDS) if (titleLower.find(w) != std::string::npos) --s;
+    return s;
+}
+} // namespace
+
+AutoTraderBot::AutoTraderBot(Broker& broker, MarketData& market)
+    : broker_(broker), market_(market) {}
+
+void AutoTraderBot::note(const std::string& msg) {
+    std::string stamped = hhmmss() + "  " + msg;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        log.push_front(stamped);
+        if (log.size() > 200) log.pop_back();
+    }
+    if (on_update) on_update();
+}
+
+bool AutoTraderBot::onCooldown(const std::string& symbol) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = last_trade_ts_.find(symbol);
+    double last = it == last_trade_ts_.end() ? 0.0 : it->second;
+    return (nowTs() - last) < effectiveCooldown();
+}
+
+void AutoTraderBot::markTraded(const std::string& symbol) {
+    std::lock_guard<std::mutex> lk(mu_);
+    last_trade_ts_[symbol] = nowTs();
+}
+
+int AutoTraderBot::openPositionCount() {
+    int n = 0;
+    for (auto& [sym, pos] : broker_.acct().positions) if (pos.shares > 0) ++n;
+    return n;
+}
+
+double AutoTraderBot::effectiveCooldown() const {
+    return tuner.current().cooldown_sec * (1.0 - 0.8 * aggressiveness);
+}
+double AutoTraderBot::swingBufferPct() const {
+    return tuner.current().buffer_pct * (1.0 - 0.5 * aggressiveness);
+}
+double AutoTraderBot::effectiveMomentumGuard() const {
+    return tuner.current().momentum_guard_pct;
+}
+int AutoTraderBot::minBuySentiment() const {
+    return aggressiveness < 0.6 ? 0 : -3;
+}
+
+bool AutoTraderBot::needsResearch(const std::string& symbol) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = last_research_ts_.find(symbol);
+    double last = it == last_research_ts_.end() ? 0.0 : it->second;
+    return (nowTs() - last) >= research_sec;
+}
+
+void AutoTraderBot::research(const std::string& symbol) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        last_research_ts_[symbol] = nowTs();
+    }
+    std::thread([this, symbol]() {
+        std::vector<NewsItem> items;
+        try {
+            items = market_.news(symbol, 10);
+        } catch (const std::exception& e) {
+            note("RESEARCH " + symbol + ": news lookup failed (" +
+                 e.what() + ")");
+            return;
+        }
+        scoreHeadlines(symbol, items);
+    }).detach();
+}
+
+void AutoTraderBot::scoreHeadlines(const std::string& symbol,
+                                   const std::vector<NewsItem>& items) {
+    int delta = 0;
+    std::string hitHeadline;
+    int newCount = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& seen = seen_headlines_[symbol];
+        for (auto& it : items) {
+            if (seen.count(it.title)) continue;
+            seen.insert(it.title);
+            ++newCount;
+            int s = scoreTitle(toLower(it.title));
+            if (s != 0 && hitHeadline.empty()) hitHeadline = it.title;
+            delta += s;
+        }
+        if (seen.size() > 300) {
+            std::set<std::string> trimmed;
+            int skip = static_cast<int>(seen.size()) - 200;
+            int i = 0;
+            for (auto& t : seen) { if (i++ >= skip) trimmed.insert(t); }
+            seen = trimmed;
+        }
+    }
+
+    if (newCount == 0) {
+        int score;
+        { std::lock_guard<std::mutex> lk(mu_); score = sentiment_score_[symbol]; }
+        note("RESEARCH " + symbol + ": no new headlines (cached " +
+             std::to_string(items.size()) + "), sentiment unchanged (" +
+             (score >= 0 ? "+" : "") + std::to_string(score) + ")");
+        return;
+    }
+
+    int score;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        score = sentiment_score_[symbol] + delta;
+        sentiment_score_[symbol] = score;
+        if (!hitHeadline.empty()) sentiment_headline_[symbol] = hitHeadline;
+    }
+    std::string verdict = score > 0 ? "bullish" : score < 0 ? "bearish" : "neutral";
+    std::string msg = "RESEARCH " + symbol + ": " + std::to_string(newCount) +
+        " new headline(s), sentiment " + verdict + " (" +
+        (score >= 0 ? "+" : "") + std::to_string(score) + ")";
+    if (!hitHeadline.empty()) msg += " \xE2\x80\x94 \"" + hitHeadline + "\"";
+    note(msg);
+}
+
+void AutoTraderBot::recordPrice(const std::string& symbol, double price) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& hist = price_history_[symbol];
+    double now = nowTs();
+    hist.emplace_back(now, price);
+    double cutoff = now - swing_window_sec - 30;
+    while (!hist.empty() && hist.front().first < cutoff) hist.pop_front();
+}
+
+std::vector<double> AutoTraderBot::windowedPrices(const std::string& symbol) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<double> out;
+    auto it = price_history_.find(symbol);
+    if (it == price_history_.end()) return out;
+    double cutoff = nowTs() - swing_window_sec;
+    for (auto& [ts, p] : it->second) if (ts >= cutoff) out.push_back(p);
+    return out;
+}
+
+bool AutoTraderBot::swingRange(const std::string& symbol, double& low, double& high) {
+    auto window = windowedPrices(symbol);
+    if (window.size() < 5) return false;
+    auto mm = std::minmax_element(window.begin(), window.end());
+    low = *mm.first;
+    high = *mm.second;
+    return true;
+}
+
+bool AutoTraderBot::swingAverage(const std::string& symbol, double& avg) {
+    auto window = windowedPrices(symbol);
+    if (window.size() < 5) return false;
+    double sum = 0;
+    for (double p : window) sum += p;
+    avg = sum / window.size();
+    return true;
+}
+
+double AutoTraderBot::recentMomentumPct(const std::string& symbol, double lookback_sec) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = price_history_.find(symbol);
+    if (it == price_history_.end() || it->second.size() < 2) return 0.0;
+    double cutoff = nowTs() - lookback_sec;
+    std::vector<double> recent;
+    for (auto& [ts, p] : it->second) if (ts >= cutoff) recent.push_back(p);
+    if (recent.size() < 2 || recent.front() <= 0) return 0.0;
+    return (recent.back() - recent.front()) / recent.front() * 100.0;
+}
+
+bool AutoTraderBot::recentRange120s(const std::string& symbol, double& low, double& high) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = price_history_.find(symbol);
+    if (it == price_history_.end()) return false;
+    double cutoff = nowTs() - 120.0;
+    std::vector<double> recent;
+    for (auto& [ts, p] : it->second) if (ts >= cutoff) recent.push_back(p);
+    if (recent.size() < 5) return false;
+    auto mm = std::minmax_element(recent.begin(), recent.end());
+    low = *mm.first;
+    high = *mm.second;
+    return true;
+}
+
+bool AutoTraderBot::needsWeeklyRefresh(const std::string& symbol) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = weekly_trend_ts_.find(symbol);
+    double ts = it == weekly_trend_ts_.end() ? 0.0 : it->second;
+    return (nowTs() - ts) >= 6 * 3600.0;
+}
+
+void AutoTraderBot::maybeRefreshWeeklyTrend(const std::string& symbol) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (weekly_fetching_.count(symbol)) return;
+    }
+    if (!needsWeeklyRefresh(symbol)) return;
+    { std::lock_guard<std::mutex> lk(mu_); weekly_fetching_.insert(symbol); }
+
+    std::thread([this, symbol]() {
+        std::vector<double> closes;
+        try {
+            closes = market_.weekly_bars(symbol, 20);
+        } catch (const std::exception& e) {
+            note("WEEKLY " + symbol + ": lookup failed (" + e.what() + ")");
+            std::lock_guard<std::mutex> lk(mu_);
+            weekly_fetching_.erase(symbol);
+            return;
+        }
+        if (closes.size() < 4) {
+            std::lock_guard<std::mutex> lk(mu_);
+            weekly_fetching_.erase(symbol);
+            return;
+        }
+        double first = closes.front(), last = closes.back();
+        double overall_pct = first != 0 ? (last - first) / first * 100.0 : 0.0;
+        size_t half = closes.size() / 2;
+        double firstHalfAvg = 0, secondHalfAvg = 0;
+        for (size_t i = 0; i < half; ++i) firstHalfAvg += closes[i];
+        firstHalfAvg /= half;
+        for (size_t i = half; i < closes.size(); ++i) secondHalfAvg += closes[i];
+        secondHalfAvg /= (closes.size() - half);
+        double drift_pct = firstHalfAvg != 0
+            ? (secondHalfAvg - firstHalfAvg) / firstHalfAvg * 100.0 : 0.0;
+
+        std::string trend;
+        if (overall_pct > 3 && drift_pct > 0) trend = "up";
+        else if (overall_pct < -3 && drift_pct < 0) trend = "down";
+        else trend = "flat";
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            weekly_trend_[symbol] = trend;
+            weekly_trend_ts_[symbol] = nowTs();
+            weekly_fetching_.erase(symbol);
+        }
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%+.1f", overall_pct);
+        note("WEEKLY " + symbol + ": " + std::to_string(closes.size()) +
+             "wk trend " + trend + " (" + buf + "% over the period)");
+    }).detach();
+}
+
+std::string AutoTraderBot::weeklyTrendFor(const std::string& symbol) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = weekly_trend_.find(symbol);
+    return it == weekly_trend_.end() ? "" : it->second; // "" = unknown yet
+}
+
+void AutoTraderBot::maybeLogStatus(const std::string& symbol, const std::string& msg) {
+    double last;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = last_status_ts_.find(symbol);
+        last = it == last_status_ts_.end() ? 0.0 : it->second;
+        if ((nowTs() - last) < status_interval_sec_) return;
+        last_status_ts_[symbol] = nowTs();
+    }
+    note("STATUS " + symbol + ": " + msg);
+}
+
+bool AutoTraderBot::standingAutobotOrder(const std::string& symbol,
+                                         const std::string& side, Order*& out) {
+    for (auto& o : broker_.acct().orders) {
+        if (o.symbol == symbol && o.side == side && o.status == "OPEN" &&
+            o.note.rfind("autobot", 0) == 0) {
+            out = &o;
+            return true;
+        }
+    }
+    return false;
+}
+
+void AutoTraderBot::trackFills(const std::string& symbol) {
+    Position pos = broker_.position(symbol);
+    bool wasOpen;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        wasOpen = open_trade_ts_.count(symbol) > 0;
+    }
+
+    if (pos.shares > 0 && !wasOpen) {
+        std::lock_guard<std::mutex> lk(mu_);
+        open_trade_ts_[symbol] = nowTs();
+    } else if (pos.shares == 0 && wasOpen) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            open_trade_ts_.erase(symbol);
+        }
+        Order* lastSell = nullptr;
+        for (auto& o : broker_.acct().orders) {
+            if (o.symbol == symbol && o.side == "SELL" && o.status == "FILLED" &&
+                o.note.rfind("autobot", 0) == 0) {
+                lastSell = &o; // orders vector is append-only -> last match is latest
+            }
+        }
+        if (lastSell) {
+            tuner.recordTrade(lastSell->pnl);
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%+.2f", lastSell->pnl);
+            note(std::string("GA: credited ") + buf + " to genome (" +
+                 tuner.summary() + ")");
+        }
+    }
+}
+
+void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
+                           double swing_avg, int sentiment) {
+    double cap = swing_avg * (1.0 - swingBufferPct());
+    cap = std::round(cap * 100.0) / 100.0;
+
+    double low120, high120;
+    if (recentRange120s(symbol, low120, high120) && cap < low120) {
+        char buf[200];
+        std::snprintf(buf, sizeof(buf),
+            "skipping buy: computed cap $%.2f is below the last 120s low "
+            "$%.2f \xE2\x80\x94 unreachable, not a real dip", cap, low120);
+        maybeLogStatus(symbol, buf);
+        return;
+    }
+
+    int shares = static_cast<int>(trade_dollars / cap);
+    if (shares <= 0) return;
+    double cost = shares * cap;
+
+    double committed = 0;
+    for (auto& o : broker_.acct().orders) {
+        if (o.status == "OPEN" && o.side == "BUY") committed += o.limit_price * o.shares;
+    }
+    if (cost + committed > broker_.acct().cash) {
+        char buf[220];
+        std::snprintf(buf, sizeof(buf),
+            "skipping buy: would need $%.2f ($%.2f already reserved), have $%.2f",
+            cost, committed, broker_.acct().cash);
+        maybeLogStatus(symbol, buf);
+        return;
+    }
+
+    Order* existing = nullptr;
+    if (standingAutobotOrder(symbol, "BUY", existing)) {
+        double drift = std::abs(cap - existing->limit_price) / existing->limit_price;
+        if (drift < 0.005) return;
+        broker_.cancel(existing->id);
+    }
+
+    try {
+        broker_.submitLimit(symbol, "BUY", shares, cap, "", "autobot (lowball)");
+        markTraded(symbol);
+        char buf[200];
+        std::snprintf(buf, sizeof(buf),
+            "BUY  %d %s limit @ $%.2f (5min avg $%.2f, sentiment %+d)",
+            shares, symbol.c_str(), cap, swing_avg, sentiment);
+        note(buf);
+    } catch (const std::exception& e) {
+        note("BUY failed " + symbol + ": " + e.what());
+    }
+}
+
+void AutoTraderBot::sellHigh(const std::string& symbol, Position pos, double swing_high) {
+    double target = std::round(swing_high * (1.0 - swingBufferPct()) * 100.0) / 100.0;
+    if (target <= pos.avg_price) return; // profit-lock/300s-rule handle losses
+
+    Order* existing = nullptr;
+    if (standingAutobotOrder(symbol, "SELL", existing)) {
+        double drift = std::abs(target - existing->limit_price) / existing->limit_price;
+        if (drift < 0.005) return;
+        broker_.cancel(existing->id);
+    }
+
+    try {
+        broker_.submitLimit(symbol, "SELL", pos.shares, target, "", "autobot (highball)");
+        markTraded(symbol);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+            "SELL %d %s limit @ $%.2f (swing high $%.2f)",
+            pos.shares, symbol.c_str(), target, swing_high);
+        note(buf);
+    } catch (const std::exception& e) {
+        note("SELL failed " + symbol + ": " + e.what());
+    }
+}
+
+void AutoTraderBot::sellAll(const std::string& symbol, double price, Position pos,
+                            const std::string& reason) {
+    broker_.cancelAutobotOrders(symbol);
+    try {
+        broker_.submitLimit(symbol, "SELL", pos.shares, price, "",
+                           "autobot (" + reason + ")");
+        markTraded(symbol);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "SELL %d %s @ $%.2f [%s]",
+                     pos.shares, symbol.c_str(), price, reason.c_str());
+        note(buf);
+    } catch (const std::exception& e) {
+        note("SELL failed " + symbol + ": " + e.what());
+    }
+}
+
+void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
+    if (!enabled || live_price <= 0) return;
+    recordPrice(symbol, live_price);
+    trackFills(symbol);
+    if (needsResearch(symbol)) research(symbol);
+    if (onCooldown(symbol)) return;
+
+    Position pos = broker_.position(symbol);
+    int sentiment;
+    { std::lock_guard<std::mutex> lk(mu_); sentiment = sentiment_score_[symbol]; }
+
+    double swingHigh = 0, swingLow = 0, swingAvg = 0;
+    double lowIgnored, highIgnored;
+    bool haveHigh = swingRange(symbol, lowIgnored, swingHigh);
+    bool haveAvg = swingAverage(symbol, swingAvg);
+
+    if (pos.shares > 0) {
+        double unrealized = (live_price - pos.avg_price) * pos.shares;
+        double tradeOpenedTs;
+        { std::lock_guard<std::mutex> lk(mu_); tradeOpenedTs = open_trade_ts_.count(symbol) ? open_trade_ts_[symbol] : nowTs(); }
+        double tradeAge = nowTs() - tradeOpenedTs;
+        bool tooYoung = tradeAge < min_loss_exit_age_sec;
+
+        if (unrealized >= profit_lock_dollars) {
+            char buf[32]; std::snprintf(buf, sizeof(buf), "profit lock +$%.2f", unrealized);
+            sellAll(symbol, live_price, pos, buf);
+            return;
+        }
+        double pct = (live_price - pos.avg_price) / pos.avg_price * 100.0;
+
+        // Never exit at a loss until the trade has had a real chance
+        // to work out; forced through once stale (the 300s rule).
+        if (pct < 0) {
+            if (tooYoung) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                    "holding a %+.2f%% loss \xE2\x80\x94 too young to exit "
+                    "(%.0fs/%.0fs), waiting for profit or the 300s force-exit window",
+                    pct, tradeAge, min_loss_exit_age_sec);
+                maybeLogStatus(symbol, buf);
+            } else {
+                char buf[32]; std::snprintf(buf, sizeof(buf), "300s force-exit at %+.2f%%", pct);
+                sellAll(symbol, live_price, pos, buf);
+            }
+            return;
+        }
+        if (pct >= take_profit_pct) {
+            char buf[32]; std::snprintf(buf, sizeof(buf), "TP %+.2f%%", pct);
+            sellAll(symbol, live_price, pos, buf);
+            return;
+        }
+        if (haveHigh) {
+            sellHigh(symbol, pos, swingHigh);
+        } else {
+            maybeLogStatus(symbol, "holding, not enough swing history for a sell target yet");
+        }
+        return;
+    }
+
+    maybeRefreshWeeklyTrend(symbol);
+    std::string weekly = weeklyTrendFor(symbol);
+    bool weeklyOk = weekly != "down";
+
+    int minSentiment = minBuySentiment();
+    double momentum = recentMomentumPct(symbol);
+    bool momentumOk = momentum <= effectiveMomentumGuard();
+
+    if (sentiment >= minSentiment && openPositionCount() < max_positions &&
+        haveAvg && momentumOk && weeklyOk) {
+        buyLow(symbol, live_price, swingAvg, sentiment);
+    } else {
+        std::ostringstream reasons;
+        bool first = true;
+        auto add = [&](const std::string& r) {
+            if (!first) reasons << ", ";
+            reasons << r; first = false;
+        };
+        if (sentiment < minSentiment) add("sentiment " + std::to_string(sentiment));
+        if (openPositionCount() >= max_positions) add("max positions reached");
+        if (!haveAvg) add("not enough swing history");
+        if (!momentumOk) {
+            char buf[64]; std::snprintf(buf, sizeof(buf), "already climbing (%+.2f%% last 20s)", momentum);
+            add(buf);
+        }
+        if (!weeklyOk) add("20-week trend is down");
+        maybeLogStatus(symbol, "no buy: " + reasons.str());
+    }
+}
+
+void AutoTraderBot::maybeDiscover() {
+    if (!enabled || !auto_discover) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (discovering_ || (nowTs() - last_discover_ts_) < discover_sec) return;
+        last_discover_ts_ = nowTs();
+        discovering_ = true;
+    }
+
+    std::thread([this]() {
+        std::vector<std::string> candidates;
+        try {
+            candidates = market_.trending(20);
+        } catch (const std::exception& e) {
+            note(std::string("DISCOVER: trending lookup failed (") + e.what() + ")");
+            std::lock_guard<std::mutex> lk(mu_);
+            discovering_ = false;
+            return;
+        }
+
+        std::set<std::string> already = open_symbols_cb ? open_symbols_cb() : std::set<std::string>{};
+        std::vector<std::string> unseen;
+        for (auto& s : candidates) {
+            if (!already.count(s)) unseen.push_back(s);
+            if (unseen.size() >= 8) break;
+        }
+        if (unseen.empty()) {
+            note("DISCOVER: no new trending symbols.");
+            std::lock_guard<std::mutex> lk(mu_);
+            discovering_ = false;
+            return;
+        }
+        std::ostringstream names;
+        for (size_t i = 0; i < unseen.size(); ++i) { if (i) names << ", "; names << unseen[i]; }
+        note("DISCOVER: scanning " + std::to_string(unseen.size()) +
+             " trending symbols (" + names.str() + ")");
+
+        for (auto& symbol : unseen) {
+            if (openPositionCount() >= max_positions) break;
+            std::vector<NewsItem> items;
+            try {
+                items = market_.news(symbol, 10);
+            } catch (...) { continue; }
+
+            int delta = 0;
+            std::string hitHeadline;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto& seen = seen_headlines_[symbol];
+                for (auto& it : items) {
+                    if (seen.count(it.title)) continue;
+                    seen.insert(it.title);
+                    int s = scoreTitle(toLower(it.title));
+                    if (s != 0 && hitHeadline.empty()) hitHeadline = it.title;
+                    delta += s;
+                }
+            }
+            int score;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                score = sentiment_score_[symbol] + delta;
+                sentiment_score_[symbol] = score;
+                if (!hitHeadline.empty()) sentiment_headline_[symbol] = hitHeadline;
+                last_research_ts_[symbol] = nowTs();
+            }
+
+            double effectiveMin = discover_min_sentiment * (1.0 - 0.7 * aggressiveness);
+            if (score >= effectiveMin) {
+                note("DISCOVER: " + symbol + " looks bullish (" +
+                     (score >= 0 ? "+" : "") + std::to_string(score) +
+                     ") \xE2\x80\x94 opening & watching." +
+                     (hitHeadline.empty() ? "" : " \"" + hitHeadline + "\""));
+                if (open_symbol_cb) open_symbol_cb(symbol, false);
+            } else {
+                note("DISCOVER: " + symbol + " sentiment " +
+                     (score >= 0 ? "+" : "") + std::to_string(score) + ", skipping.");
+            }
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        discovering_ = false;
+    }).detach();
+}

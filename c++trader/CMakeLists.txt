@@ -1,0 +1,45 @@
+cmake_minimum_required(VERSION 3.16)
+project(cpptrader LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GLFW REQUIRED glfw3)
+find_package(CURL REQUIRED)
+find_package(nlohmann_json REQUIRED)
+find_package(OpenGL REQUIRED)
+
+set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
+
+add_library(imgui STATIC
+    ${IMGUI_DIR}/imgui.cpp
+    ${IMGUI_DIR}/imgui_draw.cpp
+    ${IMGUI_DIR}/imgui_tables.cpp
+    ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/imgui_demo.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_glfw.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
+)
+target_include_directories(imgui PUBLIC
+    ${IMGUI_DIR}
+    ${IMGUI_DIR}/backends
+    ${GLFW_INCLUDE_DIRS}
+)
+target_link_libraries(imgui PUBLIC ${GLFW_LIBRARIES} OpenGL::GL)
+
+add_executable(cpptrader
+    src/main.cpp
+    src/market_data.cpp
+    src/broker.cpp
+    src/autotrader_bot.cpp
+    src/genetic_tuner.cpp
+    src/ui_app.cpp
+)
+target_include_directories(cpptrader PRIVATE src)
+target_link_libraries(cpptrader PRIVATE
+    imgui
+    CURL::libcurl
+    nlohmann_json::nlohmann_json
+    pthread
+)
