@@ -1,4 +1,5 @@
 #include "autotrader_bot.h"
+#include "risk/RiskManager.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -373,7 +374,7 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
     for (auto& o : broker_.acct().orders) {
         if (o.status == "OPEN" && o.side == "BUY") committed += o.limit_price * o.shares;
     }
-    if (cost + committed > broker_.acct().cash) {
+    if (!RiskManager::hasSufficientCash(cost, committed, broker_.acct().cash)) {
         char buf[220];
         std::snprintf(buf, sizeof(buf),
             "skipping buy: would need $%.2f ($%.2f already reserved), have $%.2f",
@@ -507,7 +508,8 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         // position age, overriding the 300s patience rule below. This
         // is the fast "stop the bleeding" exit; the 300s rule is for
         // smaller losses that haven't crossed this line yet.
-        if (pct <= panic_loss_pct || unrealized <= panic_loss_dollars) {
+        if (RiskManager::isPanicLoss(pct, unrealized, panic_loss_pct,
+                                    panic_loss_dollars)) {
             char buf[48];
             std::snprintf(buf, sizeof(buf), "panic sell %+.2f%% (%+.2f)",
                          pct, unrealized);
@@ -586,7 +588,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     double momentum = recentMomentumPct(symbol);
     bool momentumOk = momentum <= effectiveMomentumGuard();
 
-    if (sentiment >= minSentiment && openPositionCount() < max_positions &&
+    if (sentiment >= minSentiment && RiskManager::hasPositionCapacity(openPositionCount(), max_positions) &&
         haveAvg && momentumOk && weeklyOk) {
         buyLow(symbol, live_price, swingAvg, sentiment);
     } else {
@@ -597,7 +599,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
             reasons << r; first = false;
         };
         if (sentiment < minSentiment) add("sentiment " + std::to_string(sentiment));
-        if (openPositionCount() >= max_positions) add("max positions reached");
+        if (!RiskManager::hasPositionCapacity(openPositionCount(), max_positions)) add("max positions reached");
         if (!haveAvg) add("not enough swing history");
         if (!momentumOk) {
             char buf[64]; std::snprintf(buf, sizeof(buf), "already climbing (%+.2f%% last 20s)", momentum);
@@ -646,7 +648,7 @@ void AutoTraderBot::maybeDiscover() {
              " trending symbols (" + names.str() + ")");
 
         for (auto& symbol : unseen) {
-            if (openPositionCount() >= max_positions) break;
+            if (!RiskManager::hasPositionCapacity(openPositionCount(), max_positions)) break;
             std::vector<NewsItem> items;
             try {
                 items = market_.news(symbol, 10);
