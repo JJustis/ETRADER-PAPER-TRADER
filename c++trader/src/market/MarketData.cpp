@@ -287,13 +287,27 @@ std::vector<Bar> MarketData::history_bars(const std::string& symbol,
     }
     std::vector<Bar> bars;
     if (!quoteObj.contains("close")) return bars;
+
     auto closesArr = quoteObj["close"];
+    auto opensArr = quoteObj.value("open", json::array());
+    auto highsArr = quoteObj.value("high", json::array());
+    auto lowsArr = quoteObj.value("low", json::array());
+    auto volsArr = quoteObj.value("volume", json::array());
+
     size_t n = std::min(stamps.size(), closesArr.size());
     for (size_t i = 0; i < n; ++i) {
-        if (closesArr[i].is_null()) continue;
+        if (closesArr[i].is_null()) continue; // market holiday/gap -- skip, don't fabricate
         Bar b;
         b.t = stamps[i];
         b.c = closesArr[i].get<double>();
+        b.o = (i < opensArr.size() && !opensArr[i].is_null())
+            ? opensArr[i].get<double>() : b.c;
+        b.h = (i < highsArr.size() && !highsArr[i].is_null())
+            ? highsArr[i].get<double>() : b.c;
+        b.l = (i < lowsArr.size() && !lowsArr[i].is_null())
+            ? lowsArr[i].get<double>() : b.c;
+        b.v = (i < volsArr.size() && !volsArr[i].is_null())
+            ? volsArr[i].get<double>() : 0.0;
         bars.push_back(b);
     }
     return bars;

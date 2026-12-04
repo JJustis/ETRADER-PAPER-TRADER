@@ -533,7 +533,17 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
                       std::to_string(static_cast<int>(market_cache_.anchorAgeSec(symbol))) +
                       "s since last real quote) \xE2\x80\x94 exits still allowed, no new entries");
     }
-    recordPrice(symbol, live_price);
+    // Only record into price_history_ while the quote anchor is fresh.
+    // The displayed live_price is often LiveTicker's cosmetic
+    // mean-reverting simulation between real quote polls (every 15s) —
+    // normally it's pulled tightly to the last real quote so it's a
+    // fine stand-in for swing/120s-low calculations, but once the
+    // anchor goes stale the simulation keeps drifting unpinned from
+    // any real market print, degrading the 120s-low/5-min-average
+    // statistics this strategy depends on. Skipping those samples
+    // keeps price_history_ grounded in reality-adjacent data instead
+    // of an increasingly make-believe random walk.
+    if (!dataStale) recordPrice(symbol, live_price);
     trackFills(symbol);
     if (needsResearch(symbol)) research(symbol);
     if (onCooldown(symbol)) return;

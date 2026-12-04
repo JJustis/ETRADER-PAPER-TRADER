@@ -55,9 +55,18 @@ add_executable(cpptrader_tests
     tests/test_market_cache.cpp
     tests/test_strategy_signal.cpp
     tests/test_decision_manager.cpp
+    tests/test_historical_data.cpp
+    tests/test_backtest_broker.cpp
+    tests/test_backtest_engine.cpp
+    src/market/MarketData.cpp
     src/brokers/PaperBroker.cpp
+    src/brokers/BacktestBroker.cpp
     src/strategies/GeneticTuner.cpp
 )
 target_include_directories(cpptrader_tests PRIVATE src)
-target_link_libraries(cpptrader_tests PRIVATE pthread)
+target_link_libraries(cpptrader_tests PRIVATE
+    CURL::libcurl
+    nlohmann_json::nlohmann_json
+    pthread
+)
 add_test(NAME cpptrader_tests COMMAND cpptrader_tests)
