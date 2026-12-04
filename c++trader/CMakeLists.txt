@@ -43,3 +43,18 @@ target_link_libraries(cpptrader PRIVATE
     nlohmann_json::nlohmann_json
     pthread
 )
+
+# Unit tests: no GUI/curl/json deps needed — PaperBroker and
+# GeneticTuner are pure logic, RiskManager is header-only.
+enable_testing()
+add_executable(cpptrader_tests
+    tests/run_tests.cpp
+    tests/test_paper_broker.cpp
+    tests/test_genetic_tuner.cpp
+    tests/test_risk_manager.cpp
+    src/brokers/PaperBroker.cpp
+    src/strategies/GeneticTuner.cpp
+)
+target_include_directories(cpptrader_tests PRIVATE src)
+target_link_libraries(cpptrader_tests PRIVATE pthread)
+add_test(NAME cpptrader_tests COMMAND cpptrader_tests)
