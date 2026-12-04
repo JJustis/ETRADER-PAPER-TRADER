@@ -58,6 +58,8 @@ add_executable(cpptrader_tests
     tests/test_historical_data.cpp
     tests/test_backtest_broker.cpp
     tests/test_backtest_engine.cpp
+    tests/test_performance_metrics.cpp
+    tests/test_period_split.cpp
     src/market/MarketData.cpp
     src/brokers/PaperBroker.cpp
     src/brokers/BacktestBroker.cpp
