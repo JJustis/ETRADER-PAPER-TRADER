@@ -2,6 +2,7 @@
 #include "brokers/BrokerInterface.h"
 #include "market/MarketData.h"
 #include "strategies/GeneticTuner.h"
+#include "strategies/Strategy.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -22,7 +23,18 @@
 //  - 20-week trend gate blocks new buys when the long-term trend is down.
 //  - Headline sentiment (keyword scan, cached per-symbol) nudges entries.
 //  - GeneticTuner evolves buffer/cooldown/momentum-guard from real P/L.
-class AutoTraderBot {
+//
+// This is "SwingRangeStrategy" conceptually — it implements Strategy
+// so a future multi-strategy coordinator (Phase 5) can hold a
+// std::vector<Strategy*> without caring that this one also happens to
+// own research/discovery/GA machinery that a simpler strategy
+// wouldn't need. The class keeps its original name (rather than being
+// renamed/relocated to strategies/SwingRangeStrategy) because it also
+// does orchestration work — research scheduling, weekly-trend
+// fetching, symbol discovery — that the other Phase 4 strategies will
+// NOT each reimplement; that shared machinery is a reason to keep this
+// as one of "the bots," not purely a drop-in Strategy.
+class AutoTraderBot : public Strategy {
 public:
     AutoTraderBot(BrokerInterface& broker, MarketData& market);
 
@@ -50,8 +62,12 @@ public:
     GeneticTuner tuner;
 
     // Call once per tick per watched symbol with its live price.
-    void evaluate(const std::string& symbol, double live_price);
+    void evaluate(const std::string& symbol, double live_price) override;
     void maybeDiscover();
+
+    bool isEnabled() const override { return enabled; }
+    void setEnabled(bool e) override { enabled = e; }
+    std::string name() const override { return "SwingRange"; }
 
     // Everything the UI needs to show live strategy state for one
     // symbol's tab — a single locked snapshot instead of several
