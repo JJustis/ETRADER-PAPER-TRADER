@@ -83,6 +83,38 @@ void UiApp::registerBroker(const std::string& label, BrokerInterface& broker, bo
     }
 }
 
+void UiApp::registerClassicBot(ClassicSwingBot& classic) {
+    classic_bot_ = &classic;
+    classic_bot_->open_symbol_cb = [this](const std::string& sym, bool select) {
+        postToMainThread([this, sym, select]() { openSymbol(sym, select); });
+    };
+}
+
+void UiApp::drawStrategySelector() {
+    if (!classic_bot_) return; // feature not registered -- behave exactly as before
+    ImGui::SameLine(0, 24);
+    ImGui::TextDisabled("Strategy:");
+    ImGui::SameLine();
+    const char* label = use_classic_strategy_ ? "Classic (Python port)" : "Current";
+    ImGui::SetNextItemWidth(170);
+    if (ImGui::BeginCombo("##strategy_select", label)) {
+        bool currentSelected = !use_classic_strategy_;
+        if (ImGui::Selectable("Current", currentSelected)) use_classic_strategy_ = false;
+        if (currentSelected) ImGui::SetItemDefaultFocus();
+        bool classicSelected = use_classic_strategy_;
+        if (ImGui::Selectable("Classic (Python port)", classicSelected)) use_classic_strategy_ = true;
+        if (classicSelected) ImGui::SetItemDefaultFocus();
+        ImGui::EndCombo();
+    }
+    Theme::hint("\"Current\" is the swing-range strategy as it's evolved in this "
+               "C++ port (blended lowball target, trend-reversal trailing stop, "
+               "account-wide risk limits). \"Classic\" is a verbatim port of the "
+               "original Python app's strategy, before those changes -- plain "
+               "swing-high/low targeting and a straightforward percentage "
+               "stop-loss, for a side-by-side comparison. Switching does not "
+               "affect open positions/orders from either bot.");
+}
+
 void UiApp::pollRemoteBrokerInBackground() {
     // Alpaca-specific for now (the only remote broker that's actually
     // wired up and selectable) -- dynamic_cast rather than adding a
@@ -249,11 +281,24 @@ void UiApp::tick(double dt) {
     bot_tick_accum_ += dt;
     if (bot_tick_accum_ >= 0.5) {
         bot_tick_accum_ = 0;
-        bot_.maybeDiscover();
-        for (auto& [sym, s] : symbols_) {
-            auto it = last_prices_.find(sym);
-            if (it == last_prices_.end()) continue;
-            bot_.evaluate(sym, it->second);
+        // Only one strategy evaluates per tick -- whichever the
+        // dropdown has selected. Switching strategies does not touch
+        // either bot's existing open orders/positions; it only
+        // changes which one keeps acting going forward.
+        if (use_classic_strategy_ && classic_bot_) {
+            classic_bot_->maybeDiscover();
+            for (auto& [sym, s] : symbols_) {
+                auto it = last_prices_.find(sym);
+                if (it == last_prices_.end()) continue;
+                classic_bot_->evaluate(sym, it->second);
+            }
+        } else {
+            bot_.maybeDiscover();
+            for (auto& [sym, s] : symbols_) {
+                auto it = last_prices_.find(sym);
+                if (it == last_prices_.end()) continue;
+                bot_.evaluate(sym, it->second);
+            }
         }
         // Same remote-vs-local split as the live_tick_accum_ block
         // above: PaperBroker's process() is free, AlpacaBroker's is a
@@ -284,6 +329,7 @@ void UiApp::draw() {
     ImGui::TextDisabled("  REAL-TIME SANDBOX");
     ImGui::SameLine(0, 24);
     drawBrokerSelector();
+    drawStrategySelector();
     ImGui::Separator();
 
     ImGui::SetNextItemWidth(140);
@@ -463,8 +509,92 @@ void UiApp::drawBotPanel() {
     ImGui::EndChild();
 }
 
+void UiApp::drawClassicBotPanel() {
+    ImGui::BeginChild("classic_bot_panel", ImVec2(0, 260), true);
+    ImGui::TextColored(Theme::AccentAlt, "Classic Swing Bot (Python port)");
+
+    ImGui::TextColored(classic_bot_->enabled ? Theme::Up : Theme::FgDim,
+                       classic_bot_->enabled ? "\xE2\x97\x8F RUNNING" : "\xE2\x97\x8F OFF");
+    ImGui::SameLine();
+    bool wasEnabled = classic_bot_->enabled;
+    bool clicked = wasEnabled ? Theme::dangerButton("STOP BOT")
+                              : Theme::buyButton("START BOT");
+    if (clicked) classic_bot_->enabled = !classic_bot_->enabled;
+    Theme::hint(wasEnabled
+        ? "Stops the bot. Open orders stay open; it just won't place new ones."
+        : "Starts the classic swing-range auto-trader with the settings below.");
+
+    ImGui::SameLine(0, 20);
+
+    auto labeledField = [](const char* label, const char* fieldId,
+                           double* value, float width, const char* fmt) {
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(width);
+        ImGui::InputDouble(fieldId, value, 0, 0, fmt);
+    };
+
+    labeledField("Trade size $", "##ctradesize", &classic_bot_->trade_dollars, 90, "%.0f");
+    ImGui::SameLine(0, 16);
+    labeledField("TP %", "##ctp", &classic_bot_->take_profit_pct, 60, "%.1f");
+    ImGui::SameLine(0, 16);
+    labeledField("Stop loss %", "##csl", &classic_bot_->stop_loss_pct, 70, "%.1f");
+    Theme::hint("Hard percentage stop-loss -- sells immediately regardless "
+               "of position age once unrealized loss crosses this percent. "
+               "Simpler than the current strategy's dollar-based panic "
+               "circuit breaker.");
+    ImGui::SameLine(0, 16);
+    labeledField("Profit lock $", "##cprofitlock", &classic_bot_->profit_lock_dollars, 80, "%.2f");
+
+    ImGui::TextUnformatted("Max pos");
+    ImGui::SameLine();
+    int maxpos = classic_bot_->max_positions;
+    ImGui::SetNextItemWidth(60);
+    if (ImGui::InputInt("##cmaxpos", &maxpos, 0, 0)) {
+        classic_bot_->max_positions = std::max(1, maxpos);
+    }
+    ImGui::SameLine(0, 16);
+    labeledField("Panic $", "##cpanicdollars", &classic_bot_->panic_loss_dollars, 90, "%.2f");
+    Theme::hint("Dollar-based panic floor -- sells immediately if unrealized "
+               "loss crosses this amount, whichever of stop-loss % or this "
+               "triggers first.");
+
+    ImGui::TextUnformatted("Aggressiveness");
+    ImGui::SameLine();
+    float aggr = static_cast<float>(classic_bot_->aggressiveness);
+    ImGui::SetNextItemWidth(160);
+    if (ImGui::SliderFloat("##caggr", &aggr, 0.0f, 1.0f)) {
+        classic_bot_->aggressiveness = aggr;
+    }
+    ImGui::SameLine(0, 16);
+    bool discover = classic_bot_->auto_discover;
+    if (ImGui::Checkbox("Auto-discover##classic", &discover)) classic_bot_->auto_discover = discover;
+
+    ImGui::TextWrapped(
+        "Strategy: verbatim port of the original Python app's swing-range "
+        "logic, before the current C++ strategy diverged. Rests a BUY below "
+        "the 5-min average (skipped if unreachable vs. the last 120s), and "
+        "once filled, rests a SELL near the recent swing high. Never exits "
+        "at a loss until %.0fs old (then exits at the best price seen while "
+        "holding), except a hard stop-loss at %.1f%% / $%.2f which overrides "
+        "that at any age. Profit-locks at $%.2f. Gated by a 20-week trend "
+        "check and Yahoo headline sentiment. No trend-reversal trailing "
+        "stop, no account-wide risk manager -- those are Phase 6-8 "
+        "additions this classic mode intentionally omits. GA: %s",
+        classic_bot_->min_loss_exit_age_sec,
+        classic_bot_->stop_loss_pct, classic_bot_->panic_loss_dollars,
+        classic_bot_->profit_lock_dollars, classic_bot_->tuner.summary().c_str());
+
+    ImGui::Separator();
+    ImGui::BeginChild("classic_bot_log", ImVec2(0, 0), false);
+    for (auto& line : classic_bot_->log) ImGui::TextUnformatted(line.c_str());
+    ImGui::EndChild();
+    ImGui::EndChild();
+}
+
 void UiApp::drawDashboard() {
-    drawBotPanel();
+    if (use_classic_strategy_ && classic_bot_) drawClassicBotPanel();
+    else drawBotPanel();
 
     Account& a = broker_->acct();
     double mv = broker_->marketValue(last_prices_);

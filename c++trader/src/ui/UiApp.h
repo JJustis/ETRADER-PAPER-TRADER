@@ -4,6 +4,7 @@
 #include "market/MarketCache.h"
 #include "core/DecisionManager.h"
 #include "autotrader_bot.h"
+#include "strategies/ClassicSwingBot.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -76,6 +77,14 @@ public:
     // the UI stutter before this flag existed.
     void registerBroker(const std::string& label, BrokerInterface& broker, bool is_remote = false);
 
+    // Optional second strategy (verbatim-ported from the original
+    // Python app's AutoTraderBot, before Phase 6-8 diverged it --
+    // see ClassicSwingBot's header comment) -- selectable alongside
+    // the current AutoTraderBot via a dropdown next to the broker
+    // selector. Not registered unless main.cpp calls this; if never
+    // called, the UI behaves exactly as before this feature existed.
+    void registerClassicBot(ClassicSwingBot& classic);
+
     void openSymbol(const std::string& symbol, bool select);
     std::set<std::string> openSymbols();
 
@@ -114,6 +123,11 @@ private:
 
     bool activeBrokerIsRemote() const;
     void pollRemoteBrokerInBackground();
+
+    ClassicSwingBot* classic_bot_ = nullptr; // nullptr unless registerClassicBot() was called
+    bool use_classic_strategy_ = false;      // which bot's evaluate()/maybeDiscover() runs each tick
+    void drawStrategySelector();
+    void drawClassicBotPanel();
 
     void requestQuote(const std::string& symbol, bool full);
     void drawDashboard();

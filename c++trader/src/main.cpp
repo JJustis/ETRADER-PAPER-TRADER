@@ -16,6 +16,7 @@
 #include "core/AlpacaCredentials.h"
 #include "risk/AccountRiskManager.h"
 #include "brokers/AlpacaBroker.h"
+#include "strategies/ClassicSwingBot.h"
 #include <memory>
 #include <vector>
 
@@ -62,6 +63,15 @@ int main() {
     AutoTraderBot bot(broker, market, marketCache, decisions, risk);
     UiApp app(broker, market, bot, marketCache, decisions);
     app.registerBroker("Paper (local)", broker);
+
+    // Verbatim-ported classic strategy (see ClassicSwingBot.h), bound
+    // to the same broker the current bot starts on -- UiApp::setBroker()
+    // already forwards broker switches to AutoTraderBot; ClassicSwingBot
+    // has no equivalent live-switch yet (it isn't the strategy most
+    // broker-switch testing happens against), so it stays bound to
+    // whichever broker was active at construction time.
+    ClassicSwingBot classicBot(broker, market, marketCache);
+    app.registerClassicBot(classicBot);
 
     // Alpaca brokers are only registered as selectable if credentials
     // are actually configured (~/.cpptrader_alpaca.json) -- no
