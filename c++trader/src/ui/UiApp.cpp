@@ -224,8 +224,53 @@ void UiApp::openSymbol(const std::string& symbolIn, bool select) {
 
 void UiApp::requestQuote(const std::string& symbol, bool full) {
     std::thread([this, symbol, full]() {
+        Quote q;
+        bool gotQuote = false;
         try {
-            Quote q = market_.quote(symbol, "1d", full ? "1m" : "5m", full);
+            q = market_.quote(symbol, "1d", full ? "1m" : "5m", full);
+            gotQuote = true;
+        } catch (...) {
+            // Yahoo failed (rate-limited, network issue, etc.) -- if
+            // the active broker is Alpaca, fall back to ITS quote
+            // endpoint instead of leaving this symbol with no live
+            // price at all. Alpaca's quote is just a last-trade price
+            // (no history/volume/bid-ask), so this is a real but
+            // thinner substitute: has_quote still becomes true and
+            // the bot can evaluate/trade normally, just without the
+            // richer Yahoo-only fields (history chart backfill, etc.)
+            // until Yahoo recovers.
+            auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
+            if (alpaca && alpaca->isReady()) {
+                try {
+                    double px = alpaca->fetchQuote(symbol);
+                    if (px > 0) {
+                        q = Quote{};
+                        q.symbol = symbol;
+                        q.price = px;
+                        q.source = DataSource::Live;
+                        // fetched_at MUST be set -- MarketCache::updateAnchor()
+                        // uses this as the anchor's freshness clock
+                        // (anchor_fetched_at = q.fetched_at). Left at
+                        // its default 0.0, isStale() computes an
+                        // effectively infinite age and permanently
+                        // refuses new entries, which is exactly what
+                        // silently broke this fallback the first time:
+                        // quotes "worked" (has_quote/last_prices_ got
+                        // populated, so a live price was visible) but
+                        // the bot treated the data as stale forever
+                        // and never bought anything.
+                        q.fetched_at = std::chrono::duration<double>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                        gotQuote = true;
+                    }
+                } catch (...) {
+                    // Both providers failed -- symbol stays without a
+                    // live price this cycle, same as before this
+                    // fallback existed.
+                }
+            }
+        }
+        if (gotQuote) {
             postToMainThread([this, symbol, q]() {
                 auto it = symbols_.find(symbol);
                 if (it == symbols_.end()) return;
@@ -253,10 +298,12 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
                     }
                 }
             });
-        } catch (...) {
-            // Silent on failure, same tolerance as the Python app's
-            // fallback-to-Stooq/soft-fail behavior for quote polls.
         }
+        // If gotQuote is still false here, both Yahoo and (if
+        // applicable) Alpaca failed for this symbol this cycle --
+        // same silent tolerance the original Yahoo-only version had,
+        // same as the Python app's fallback-to-Stooq/soft-fail
+        // behavior for quote polls.
     }).detach();
 }
 
