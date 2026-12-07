@@ -92,3 +92,18 @@ target_link_libraries(cpptrader_tests PRIVATE
     pthread
 )
 add_test(NAME cpptrader_tests COMMAND cpptrader_tests)
+
+# One-time manual cleanup utility (see tools/cleanup_alpaca_duplicates.cpp) --
+# not part of the app, not run automatically, built only for direct
+# manual invocation when needed.
+add_executable(cleanup_alpaca_duplicates
+    tools/cleanup_alpaca_duplicates.cpp
+    src/brokers/AlpacaBroker.cpp
+    src/core/AlpacaCredentials.cpp
+)
+target_include_directories(cleanup_alpaca_duplicates PRIVATE src)
+target_link_libraries(cleanup_alpaca_duplicates PRIVATE
+    CURL::libcurl
+    nlohmann_json::nlohmann_json
+    pthread
+)
