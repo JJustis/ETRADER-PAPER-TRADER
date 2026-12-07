@@ -329,7 +329,17 @@ void AutoTraderBot::maybeLogStatus(const std::string& symbol, const std::string&
 bool AutoTraderBot::standingAutobotOrder(const std::string& symbol,
                                          const std::string& side, Order*& out) {
     for (auto& o : broker_->acct().orders) {
-        if (o.symbol == symbol && o.side == side && o.status == "OPEN" &&
+        // SUBMITTING included alongside OPEN: AlpacaBroker places
+        // orders asynchronously (see AlpacaBroker.h) -- a freshly
+        // submitted order sits at SUBMITTING for however long the
+        // background thread takes to hear back from Alpaca, which can
+        // be several bot ticks (every 0.5s). Matching only OPEN meant
+        // every tick during that window saw "no standing order" and
+        // placed ANOTHER one, duplicating trades for any remote
+        // broker (PaperBroker never showed this since its orders go
+        // OPEN synchronously/instantly).
+        if (o.symbol == symbol && o.side == side &&
+            (o.status == "OPEN" || o.status == "SUBMITTING") &&
             o.note.rfind("autobot", 0) == 0) {
             out = &o;
             return true;
@@ -389,16 +399,39 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
     double low120, high120;
     bool have120 = recentRange120s(symbol, low120, high120);
 
-    // cap is derived from the 5-min average, low120 from the 120s
-    // minimum — different statistics, so cap can land a few cents
-    // below low120 purely from averaging lag even when the price is
-    // genuinely reachable. A small tolerance (0.1%) absorbs that
-    // without losing the "don't rest an order nowhere near reality"
-    // guard against a truly unreachable target. This check runs
-    // against the swing-average cap BEFORE the blend below, since the
-    // blend is a deliberate further discount, not an averaging-lag
-    // accident — checking it post-blend would make the guard reject
-    // the exact thing the blend exists to do.
+    // Lowball floor: the buy target is never allowed below the actual
+    // lowest real print seen in the last 5 minutes -- no averaging,
+    // no discount past that floor, since a cap below the real 5-min
+    // low isn't "aggressive," it's resting an order against a price
+    // that was never actually reached. If a standing buy order for
+    // this symbol has gone unfilled for 300s at that floor, relax it:
+    // fall back to the (necessarily higher, more reachable) 120s low
+    // instead, so a stale order isn't left resting forever against a
+    // floor the market has since moved away from.
+    bool useRelaxedFloor = false;
+    {
+        Order* standing = nullptr;
+        if (standingAutobotOrder(symbol, "BUY", standing) &&
+            nowTs() - standing->created_ts >= 300.0) {
+            useRelaxedFloor = true;
+        }
+    }
+    double floor = 0.0;
+    if (useRelaxedFloor && have120) {
+        floor = low120;
+    } else if (swing_low_5min > 0) {
+        floor = swing_low_5min;
+    }
+    if (floor > 0 && cap < floor) {
+        cap = std::round(floor * 100.0) / 100.0;
+    }
+
+    // Reachability guard: even after flooring, a cap derived from the
+    // swing average could still rest meaningfully ABOVE both windows
+    // (nothing to fix there -- that's just a less aggressive buy) or,
+    // in degenerate cases, below the 120s low with no 5min data to
+    // floor against. The 0.1% tolerance absorbs ordinary
+    // averaging-lag noise between the two statistics.
     if (have120 && cap < low120 * (1.0 - 0.001)) {
         char buf[200];
         std::snprintf(buf, sizeof(buf),
@@ -408,31 +441,21 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
         return;
     }
 
-    // Blended lowball target: if the 5-minute window found a lower
-    // low than the 120s window (a dip that happened a while ago but
-    // hasn't repeated in the last 120s), average the two lows
-    // together to pull the buy target down further than the 120s
-    // window alone would justify — "grade the trade" against the
-    // deeper recent history instead of only the last two minutes.
-    // Only engages when the 5min low is genuinely lower; otherwise the
-    // 120s low alone is already the tighter, more current read. Not
-    // run through the reachability guard above (see its comment) —
-    // bounded instead by never discounting below the 5min low itself,
-    // so the blended target can never be more aggressive than the
-    // actual lowest real print seen in the last 5 minutes.
-    if (have120 && swing_low_5min > 0 && swing_low_5min < low120) {
-        double blended = (low120 + swing_low_5min) / 2.0;
-        double flooredBlend = std::max(blended, swing_low_5min);
-        cap = std::min(cap, std::round(flooredBlend * 100.0) / 100.0);
-    }
-
     int shares = static_cast<int>(trade_dollars / cap);
     if (shares <= 0) return;
     double cost = shares * cap;
 
     double committed = 0;
     for (auto& o : broker_->acct().orders) {
-        if (o.status == "OPEN" && o.side == "BUY") committed += o.limit_price * o.shares;
+        // SUBMITTING included alongside OPEN -- see
+        // standingAutobotOrder's comment: an async broker's
+        // just-placed order reserves cash before Alpaca has
+        // confirmed it, so excluding SUBMITTING here would let a
+        // second order double-commit cash the first one already
+        // claimed.
+        if ((o.status == "OPEN" || o.status == "SUBMITTING") && o.side == "BUY") {
+            committed += o.limit_price * o.shares;
+        }
     }
     if (!RiskManager::hasSufficientCash(cost, committed, broker_->acct().cash)) {
         char buf[220];
