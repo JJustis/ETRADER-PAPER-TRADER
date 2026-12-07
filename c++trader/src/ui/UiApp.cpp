@@ -902,7 +902,7 @@ void UiApp::drawDashboard() {
                         }
                         std::snprintf(override_dollars_buf_, sizeof(override_dollars_buf_), "%.2f", existing->dollars);
                     }
-                    ImGui::OpenPopup("manual_override_modal");
+                    want_open_override_modal_ = true;
                 }
                 if (hasOverride && ImGui::MenuItem("Clear manual override")) {
                     manual_overrides_.clear(sym);
@@ -947,6 +947,10 @@ void UiApp::drawDashboard() {
 }
 
 void UiApp::drawManualOverrideModal() {
+    if (want_open_override_modal_) {
+        ImGui::OpenPopup("manual_override_modal");
+        want_open_override_modal_ = false;
+    }
     if (ImGui::BeginPopupModal("manual_override_modal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Manual override: %s", override_editing_symbol_.c_str());
         Theme::hint("Overrides EVERY bot's own buy/sell decisions for this "

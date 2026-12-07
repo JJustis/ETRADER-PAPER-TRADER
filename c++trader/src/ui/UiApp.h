@@ -151,6 +151,16 @@ private:
     char override_buy_buf_[32] = "";
     char override_sell_buf_[32] = "";
     char override_dollars_buf_[32] = "";
+    // OpenPopup() for a modal must be called from the same ID-stack
+    // level the modal's BeginPopupModal() lives at -- calling it from
+    // inside a DIFFERENT already-open popup (the right-click context
+    // menu) silently fails to actually open the modal, since the
+    // context menu closes itself the same frame a MenuItem is
+    // clicked. Deferred via this flag instead: the context menu just
+    // requests the open, and drawManualOverrideModal() (called from
+    // drawDashboard()'s top level, outside any other popup) performs
+    // the actual OpenPopup() call.
+    bool want_open_override_modal_ = false;
     void drawManualOverrideModal();
 
     void requestQuote(const std::string& symbol, bool full);
