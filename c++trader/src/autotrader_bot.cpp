@@ -570,10 +570,18 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
         return;
     }
 
+    // Drift tolerance widened 0.5% -> 2% (here and the three other
+    // standing-order drift checks below in sellHigh/consumeDecision/
+    // sellAll) -- confirmed live against DIS's real order history: the
+    // resting buy kept getting cancelled and replaced over ~1-cent
+    // moves every ~60s swing refresh, never surviving long enough to
+    // actually fill even though the dip was real. 2% is still tight
+    // enough to reprice on a genuinely meaningful move, loose enough
+    // to stop interrupting fills over routine noise.
     Order* existing = nullptr;
     if (standingAutobotOrder(symbol, "BUY", existing)) {
         double drift = std::abs(cap - existing->limit_price) / existing->limit_price;
-        if (drift < 0.005) return;
+        if (drift < 0.02) return;
     }
 
     // Strategy-level checks passed — emit the signal for the
@@ -631,7 +639,7 @@ void AutoTraderBot::sellHigh(const std::string& symbol, Position pos, double swi
     Order* existing = nullptr;
     if (standingAutobotOrder(symbol, "SELL", existing)) {
         double drift = std::abs(target - existing->limit_price) / existing->limit_price;
-        if (drift < 0.005) return;
+        if (drift < 0.02) return;
     }
 
     double distance_pct = (target - pos.avg_price) / pos.avg_price * 100.0;
@@ -700,7 +708,7 @@ void AutoTraderBot::consumeDecision(const std::string& symbol, double live_price
     if (standingAutobotOrder(symbol, side, existing)) {
         double drift = std::abs(decision.target_price - existing->limit_price) /
                       existing->limit_price;
-        if (drift < 0.005) return; // close enough, don't re-place
+        if (drift < 0.02) return; // close enough, don't re-place
 
         // Don't cancel-and-reprice an order that's already fillable
         // against the current live price -- repricing races the
@@ -752,7 +760,7 @@ void AutoTraderBot::sellAll(const std::string& symbol, double price, Position po
     if (standingAutobotOrder(symbol, "SELL", existing)) {
         if (price >= existing->limit_price) return; // already fillable -- let it sit
         double drift = std::abs(price - existing->limit_price) / existing->limit_price;
-        if (drift < 0.005) return; // close enough, don't re-place
+        if (drift < 0.02) return; // close enough, don't re-place
     }
 
     broker_->cancelAutobotOrders(symbol);
@@ -1024,7 +1032,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
                 if (standingAutobotOrder(symbol, "SELL", existing)) {
                     double drift = std::abs(target - existing->limit_price) /
                                   existing->limit_price;
-                    needsNew = drift >= 0.005;
+                    needsNew = drift >= 0.02;
                     if (needsNew) broker_->cancel(existing->id);
                 }
                 if (needsNew) {
