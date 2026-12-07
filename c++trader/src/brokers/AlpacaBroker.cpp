@@ -302,9 +302,11 @@ void AlpacaBroker::placeOrderInBackground(std::string placeholderId, std::string
     // nothing to update, the request was already sent either way.
 }
 
-Order& AlpacaBroker::submitMarketSell(const std::string& symbol, int shares, const std::string& note) {
+Order& AlpacaBroker::submitMarket(const std::string& symbol, const std::string& side,
+                                 int shares, const std::string& note) {
     if (!account_loaded_) throw std::invalid_argument("AlpacaBroker: call loadAccount() first");
     if (shares <= 0) throw std::invalid_argument("Shares must be greater than zero.");
+    if (side != "BUY" && side != "SELL") throw std::invalid_argument("side must be BUY or SELL");
 
     std::string placeholderId = "pending-" + hexId();
     {
@@ -312,7 +314,7 @@ Order& AlpacaBroker::submitMarketSell(const std::string& symbol, int shares, con
         Order order;
         order.id = placeholderId;
         order.symbol = symbol;
-        order.side = "SELL";
+        order.side = side;
         order.shares = shares;
         order.limit_price = 0.0; // market order -- no limit price
         order.created = hhmmss();
@@ -326,13 +328,13 @@ Order& AlpacaBroker::submitMarketSell(const std::string& symbol, int shares, con
     // limit_price = 0 tells placeOrderInBackground() to send a market
     // order instead of a limit order (see its comment).
     std::thread(&AlpacaBroker::placeOrderInBackground, this,
-               placeholderId, symbol, std::string("SELL"), shares, 0.0).detach();
+               placeholderId, symbol, side, shares, 0.0).detach();
 
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& o : accounts_[current_].orders) {
         if (o.id == placeholderId) return o;
     }
-    throw std::runtime_error("AlpacaBroker::submitMarketSell: placeholder order vanished");
+    throw std::runtime_error("AlpacaBroker::submitMarket: placeholder order vanished");
 }
 
 std::pair<Order*, Order*> AlpacaBroker::submitBracket(const std::string& symbol,

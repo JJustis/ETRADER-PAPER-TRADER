@@ -172,6 +172,32 @@ TEST(submit_market_sell_throws_when_account_not_loaded) {
     ASSERT_THROWS(b->submitMarketSell("AAPL", 10));
 }
 
+TEST(submit_market_buy_places_order_with_no_limit_price) {
+    int call = 0;
+    auto b = makeBroker([&call](const std::string&, const std::string&,
+                                const std::string&, const std::string&, const std::string&) {
+        ++call;
+        if (call == 1) return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+        return json({{"id", "market-buy-1"}, {"status", "new"}}).dump();
+    });
+    b->loadAccount();
+    Order& o = b->submitMarket("AAPL", "BUY", 5, "instant buy on dip");
+    ASSERT_NEAR(o.limit_price, 0.0, 0.001);
+    waitForAsync();
+    ASSERT_EQ(o.id, std::string("market-buy-1"));
+    ASSERT_EQ(o.status, std::string("OPEN"));
+    ASSERT_EQ(o.side, std::string("BUY"));
+}
+
+TEST(submit_market_rejects_invalid_side) {
+    auto b = makeBroker([](const std::string&, const std::string&,
+                           const std::string&, const std::string&, const std::string&) {
+        return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+    });
+    b->loadAccount();
+    ASSERT_THROWS(b->submitMarket("AAPL", "HOLD", 5));
+}
+
 TEST(submit_bracket_places_parent_then_reports_unsupported) {
     int call = 0;
     auto b = makeBroker([&call](const std::string&, const std::string&,

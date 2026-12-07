@@ -249,11 +249,12 @@ double AutoTraderBot::recentMomentumPct(const std::string& symbol, double lookba
     return (recent.back() - recent.front()) / recent.front() * 100.0;
 }
 
-bool AutoTraderBot::recentRange120s(const std::string& symbol, double& low, double& high) {
+bool AutoTraderBot::recentRangeWindow(const std::string& symbol, double window_sec,
+                                      double& low, double& high) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = price_history_.find(symbol);
     if (it == price_history_.end()) return false;
-    double cutoff = nowTs() - 120.0;
+    double cutoff = nowTs() - window_sec;
     std::vector<double> recent;
     for (auto& [ts, p] : it->second) if (ts >= cutoff) recent.push_back(p);
     if (recent.size() < kMinSwingSamples) return false;
@@ -261,6 +262,35 @@ bool AutoTraderBot::recentRange120s(const std::string& symbol, double& low, doub
     low = *mm.first;
     high = *mm.second;
     return true;
+}
+
+bool AutoTraderBot::recentRange120s(const std::string& symbol, double& low, double& high) {
+    return recentRangeWindow(symbol, 120.0, low, high);
+}
+
+void AutoTraderBot::maybeInstantBuyOnDip(const std::string& symbol, double live_price) {
+    Order* existing = nullptr;
+    if (!standingAutobotOrder(symbol, "BUY", existing)) return; // scoped to symbols with an open buy order only
+    if (live_price > existing->limit_price) return; // dip hasn't actually reached the standing order's limit yet
+
+    double low30, high30;
+    double fillPrice = existing->limit_price; // fallback if 30s history isn't available yet
+    if (recentRangeWindow(symbol, 30.0, low30, high30)) fillPrice = low30;
+    fillPrice = std::round(fillPrice * 100.0) / 100.0;
+
+    try {
+        broker_->cancel(existing->id);
+        broker_->submitLimit(symbol, "BUY", existing->shares, fillPrice, "",
+                            "autobot (instant buy on dip)");
+        markTraded(symbol);
+        char buf[200];
+        std::snprintf(buf, sizeof(buf),
+            "INSTANT BUY %d %s @ $%.2f (lowest in last 30s, live $%.2f reached limit $%.2f)",
+            existing->shares, symbol.c_str(), fillPrice, live_price, existing->limit_price);
+        note(buf);
+    } catch (const std::exception& e) {
+        note("INSTANT BUY failed " + symbol + ": " + e.what());
+    }
 }
 
 bool AutoTraderBot::fastDropDetected(const std::string& symbol, double live_price,
@@ -822,6 +852,14 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
             return;
         }
     }
+
+    // Instant buy on dip: scoped to symbols that already have an open
+    // BUY order resting (not a new-entry trigger) -- the moment live
+    // price confirms the dip has reached that order's limit, convert
+    // it to an immediate fill at the lowest price actually seen in
+    // the last 30s instead of waiting for the broker's own book to
+    // match the resting limit naturally.
+    maybeInstantBuyOnDip(symbol, live_price);
     // Phase 3 safety requirement: never treat stale/missing data as a
     // valid trading opportunity. Exits (sell/panic-sell/force-exit)
     // are still allowed on stale data below — getting out of a

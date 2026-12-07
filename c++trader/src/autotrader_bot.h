@@ -211,6 +211,21 @@ private:
     // is built around.
     double recentMomentumPct(const std::string& symbol, double lookback_sec = 90.0);
     bool recentRange120s(const std::string& symbol, double& low, double& high);
+    // Generalized window-range helper (recentRange120s wraps this with
+    // window_sec=120.0) -- used directly with window_sec=30.0 for the
+    // instant-buy trigger: when a standing BUY order's limit has been
+    // reached, the actual fill price should be the lowest real print
+    // in the last 30s, not just the standing order's own limit price
+    // (which could be stale relative to an even lower recent dip).
+    bool recentRangeWindow(const std::string& symbol, double window_sec, double& low, double& high);
+
+    // Converts an already-resting BUY limit order to an immediate
+    // market-equivalent fill at the lowest price seen in the last 30s,
+    // the instant live price confirms the dip has actually reached
+    // that order's limit -- rather than waiting for Alpaca's own book
+    // to match the resting limit naturally. Scoped to symbols that
+    // ALREADY have an open buy order (not a new-entry trigger).
+    void maybeInstantBuyOnDip(const std::string& symbol, double live_price);
 
     // True if this symbol's price has dropped by at least
     // fast_drop_dollars (in per-share terms * current shares held) at

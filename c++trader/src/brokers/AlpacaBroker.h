@@ -118,17 +118,27 @@ public:
     double fetchQuote(const std::string& symbol);
 
     // Places a true market order (no limit price, fills at whatever
-    // the current market price is) -- used by the UI's manual
-    // "Sell now" action, which needs to execute regardless of a valid
-    // last_prices_/quote being available locally (BrokerInterface's
-    // submitLimit() always requires a limit_price > 0, so it can't
-    // express "just get me out now"). Not part of BrokerInterface
-    // since that abstraction is limit-order-only by design; this is
-    // deliberately Alpaca-specific, called directly by UI code that
-    // already dynamic_casts to AlpacaBroker for other reasons (see
-    // UiApp::pollRemoteBrokerInBackground). Async internally, same
-    // placeholder-then-update pattern as submitLimit().
-    Order& submitMarketSell(const std::string& symbol, int shares, const std::string& note = "");
+    // the current market price is) for either side. Originally
+    // SELL-only (the UI's manual "Sell now" action, which needs to
+    // execute regardless of a valid last_prices_/quote being
+    // available locally -- BrokerInterface's submitLimit() always
+    // requires a limit_price > 0, so it can't express "just get me
+    // out now"); generalized to both sides for AutoTraderBot's
+    // instant-fill trigger (converts a resting BUY limit to a market
+    // order the moment live price drops to/below it, instead of
+    // waiting for Alpaca's own book to match the resting limit). Not
+    // part of BrokerInterface since that abstraction is limit-order-
+    // only by design; this is deliberately Alpaca-specific, called
+    // directly by code that already dynamic_casts to AlpacaBroker for
+    // other reasons. Async internally, same placeholder-then-update
+    // pattern as submitLimit().
+    Order& submitMarket(const std::string& symbol, const std::string& side,
+                       int shares, const std::string& note = "");
+    // Kept as a thin wrapper -- existing callers (UiApp's manual
+    // "Sell now") don't need to change.
+    Order& submitMarketSell(const std::string& symbol, int shares, const std::string& note = "") {
+        return submitMarket(symbol, "SELL", shares, note);
+    }
 
     bool isPaper() const { return config_.paper; }
 
