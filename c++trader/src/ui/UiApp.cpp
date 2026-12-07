@@ -515,7 +515,36 @@ void UiApp::drawDashboard() {
         for (auto& [sym, pos] : a.positions) {
             if (pos.shares <= 0) continue;
             ImGui::TableNextRow();
-            ImGui::TableNextColumn(); ImGui::TextUnformatted(sym.c_str());
+            ImGui::TableNextColumn();
+            // Invisible full-row Selectable underneath the symbol text
+            // so right-clicking anywhere on the row (not just the
+            // text) opens the sell-now context menu.
+            ImGui::PushID(sym.c_str());
+            ImGui::Selectable(sym.c_str(), false, ImGuiSelectableFlags_SpanAllColumns);
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                ImGui::OpenPopup("row_ctx");
+            }
+            if (ImGui::BeginPopup("row_ctx")) {
+                ImGui::Text("%s - %d shares @ avg $%.2f", sym.c_str(), pos.shares, pos.avg_price);
+                ImGui::Separator();
+                if (ImGui::MenuItem("Sell now (market)")) {
+                    auto priceIt = last_prices_.find(sym);
+                    double px = priceIt != last_prices_.end() ? priceIt->second : pos.avg_price;
+                    try {
+                        broker_->cancelAutobotOrders(sym);
+                        broker_->submitLimit(sym, "SELL", pos.shares, px * 0.99, "", "manual sell now");
+                        bot_.log.push_front("MANUAL SELL " + std::to_string(pos.shares) +
+                                           " " + sym + " @ ~$" +
+                                           std::to_string(px * 0.99));
+                        while (bot_.log.size() > 200) bot_.log.pop_back();
+                    } catch (const std::exception& e) {
+                        bot_.log.push_front("MANUAL SELL failed " + sym + ": " + e.what());
+                        while (bot_.log.size() > 200) bot_.log.pop_back();
+                    }
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
             ImGui::TableNextColumn(); ImGui::Text("%d", pos.shares);
             ImGui::TableNextColumn(); ImGui::Text("%.2f", pos.avg_price);
             auto it = last_prices_.find(sym);

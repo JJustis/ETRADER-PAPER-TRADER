@@ -142,6 +142,14 @@ int main() {
     for (auto& [sym, pos] : app.activeBroker().acct().positions) {
         if (pos.shares > 0) app.openSymbol(sym, false);
     }
+    // Same guarantee for every symbol with a still-open order (e.g. a
+    // resting autobot sell that survived a restart, or one restored
+    // from Alpaca's own books by AlpacaBroker::loadAccount) -- an open
+    // order should never be invisible just because its tab wasn't
+    // saved/open last session.
+    for (auto* o : app.activeBroker().openOrders()) {
+        app.openSymbol(o->symbol, false);
+    }
 
     auto lastFrame = std::chrono::steady_clock::now();
     double saveAccum = 0.0;

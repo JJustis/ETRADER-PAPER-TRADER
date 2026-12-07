@@ -614,6 +614,24 @@ void AutoTraderBot::consumeDecision(const std::string& symbol, double live_price
 
 void AutoTraderBot::sellAll(const std::string& symbol, double price, Position pos,
                             const std::string& reason) {
+    // Every profit-lock/trend-reversal/TP/panic check re-triggers
+    // this every tick (0.5s) while its condition stays true -- which
+    // it will, since the position hasn't actually sold yet. Without
+    // this guard, a standing order already resting at essentially the
+    // current price got cancelled and replaced on every single tick
+    // (confirmed against Alpaca's real order history: SELL orders
+    // cancelled 400-500ms after being placed, far faster than any
+    // genuine market-driven reprice), so it never survived long
+    // enough to actually fill -- the exact reported symptom of "big
+    // unrealized profit, bot logs a SELL every tick, nothing closes."
+    // Mirrors consumeDecision()'s already-fillable check.
+    Order* existing = nullptr;
+    if (standingAutobotOrder(symbol, "SELL", existing)) {
+        if (price >= existing->limit_price) return; // already fillable -- let it sit
+        double drift = std::abs(price - existing->limit_price) / existing->limit_price;
+        if (drift < 0.005) return; // close enough, don't re-place
+    }
+
     broker_->cancelAutobotOrders(symbol);
     try {
         broker_->submitLimit(symbol, "SELL", pos.shares, price, "",
