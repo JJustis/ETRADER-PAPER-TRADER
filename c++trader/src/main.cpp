@@ -146,7 +146,7 @@ int main() {
     bool restored = false;
     std::vector<std::string> savedOpenSymbols;
     try {
-        restored = store.load(broker, bot, &savedOpenSymbols);
+        restored = store.load(broker, bot, &savedOpenSymbols, &app.manualOverrides());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "PersistenceStore::load failed: %s\n", e.what());
     }
@@ -224,7 +224,7 @@ int main() {
         saveAccum += dt;
         if (saveAccum >= 30.0) {
             saveAccum = 0.0;
-            try { store.save(broker, bot, currentOpenSymbols()); }
+            try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides()); }
             catch (const std::exception& e) {
                 std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
             }
@@ -247,7 +247,7 @@ int main() {
         glfwSwapBuffers(window);
     }
 
-    try { store.save(broker, bot, currentOpenSymbols()); }
+    try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides()); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
     }

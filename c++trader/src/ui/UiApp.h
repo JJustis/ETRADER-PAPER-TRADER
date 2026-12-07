@@ -67,6 +67,10 @@ public:
     // user has switched to Alpaca.
     BrokerInterface& activeBroker() { return *broker_; }
 
+    // For main.cpp to pass into PersistenceStore::save()/load() so
+    // manual overrides persist across restarts.
+    ManualOverride& manualOverrides() { return manual_overrides_; }
+
     // Registers a broker as selectable in the top-of-app dropdown
     // (Paper / Alpaca Paper / Alpaca Live / ...). `label` is shown in
     // the dropdown. The first broker registered becomes the

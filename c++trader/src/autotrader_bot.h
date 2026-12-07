@@ -227,6 +227,16 @@ private:
     // ALREADY have an open buy order (not a new-entry trigger).
     void maybeInstantBuyOnDip(const std::string& symbol, double live_price);
 
+    // Symmetric to maybeInstantBuyOnDip(), for the sell side: scoped
+    // to symbols with an already-resting SELL order only (checked via
+    // standingAutobotOrder, not via held positions -- "not positions")
+    // -- the moment live price rises to/above that order's limit,
+    // force the sale at the HIGHEST price seen in the last 30s (the
+    // best available exit, not just whatever live price happened to
+    // be at the instant of trigger) instead of waiting for the
+    // resting limit to match on the broker's own book.
+    void maybeInstantSellOnRise(const std::string& symbol, double live_price);
+
     // True if this symbol's price has dropped by at least
     // fast_drop_dollars (in per-share terms * current shares held) at
     // some point within fast_drop_window_sec. Looks for the single

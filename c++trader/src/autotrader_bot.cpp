@@ -306,6 +306,39 @@ void AutoTraderBot::maybeInstantBuyOnDip(const std::string& symbol, double live_
     }
 }
 
+void AutoTraderBot::maybeInstantSellOnRise(const std::string& symbol, double live_price) {
+    Order* existing = nullptr;
+    if (!standingAutobotOrder(symbol, "SELL", existing)) return; // scoped to symbols with an open SELL order only, not held positions
+
+    // Already converted -- same reasoning as maybeInstantBuyOnDip:
+    // standingAutobotOrder() matches ANY open autobot SELL order,
+    // including this function's own replacement, so without this
+    // check it would re-trigger on itself every tick.
+    if (existing->note.find("instant sell on rise") != std::string::npos) return;
+
+    if (live_price < existing->limit_price) return; // rise hasn't actually reached the standing order's limit yet
+
+    double low30, high30;
+    double fillPrice = existing->limit_price; // fallback if 30s history isn't available yet
+    if (recentRangeWindow(symbol, 30.0, low30, high30)) fillPrice = high30;
+    fillPrice = std::round(fillPrice * 100.0) / 100.0;
+    int shares = existing->shares;
+
+    try {
+        broker_->cancel(existing->id);
+        broker_->submitLimit(symbol, "SELL", shares, fillPrice, "",
+                            "autobot (instant sell on rise)");
+        markTraded(symbol);
+        char buf[200];
+        std::snprintf(buf, sizeof(buf),
+            "INSTANT SELL %d %s @ $%.2f (highest in last 30s, live $%.2f reached limit $%.2f)",
+            shares, symbol.c_str(), fillPrice, live_price, existing->limit_price);
+        note(buf);
+    } catch (const std::exception& e) {
+        note("INSTANT SELL failed " + symbol + ": " + e.what());
+    }
+}
+
 bool AutoTraderBot::fastDropDetected(const std::string& symbol, double live_price,
                                      int shares, double& dropDollars) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -881,6 +914,9 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     // the last 30s instead of waiting for the broker's own book to
     // match the resting limit naturally.
     maybeInstantBuyOnDip(symbol, live_price);
+    // Symmetric sell-side trigger -- scoped to symbols with an open
+    // SELL order resting, not to held positions.
+    maybeInstantSellOnRise(symbol, live_price);
     // Phase 3 safety requirement: never treat stale/missing data as a
     // valid trading opportunity. Exits (sell/panic-sell/force-exit)
     // are still allowed on stale data below — getting out of a

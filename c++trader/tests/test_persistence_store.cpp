@@ -23,6 +23,82 @@ TEST(load_on_missing_file_returns_false_without_throwing) {
     ASSERT_FALSE(loaded);
 }
 
+TEST(save_then_load_round_trips_manual_overrides) {
+    std::string path = tempPath();
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
+
+        ManualOverride overrides;
+        ManualOverride::Entry e;
+        e.buy_price = 100.0;
+        e.sell_price = 110.0;
+        e.dollars = 500.0;
+        overrides.set("AAPL", e);
+        ManualOverride::Entry e2;
+        e2.sell_price = 50.0; // buy_price intentionally unset
+        overrides.set("MSFT", e2);
+
+        store.save(broker, bot, {}, &overrides);
+    }
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
+
+        ManualOverride loadedOverrides;
+        bool loaded = store.load(broker, bot, nullptr, &loadedOverrides);
+        ASSERT_TRUE(loaded);
+
+        ASSERT_TRUE(loadedOverrides.has("AAPL"));
+        auto aapl = loadedOverrides.get("AAPL");
+        ASSERT_NEAR(*aapl->buy_price, 100.0, 0.001);
+        ASSERT_NEAR(*aapl->sell_price, 110.0, 0.001);
+        ASSERT_NEAR(aapl->dollars, 500.0, 0.001);
+
+        ASSERT_TRUE(loadedOverrides.has("MSFT"));
+        auto msft = loadedOverrides.get("MSFT");
+        ASSERT_FALSE(msft->buy_price.has_value());
+        ASSERT_TRUE(msft->sell_price.has_value());
+    }
+    std::remove(path.c_str());
+}
+
+TEST(load_without_overrides_pointer_does_not_crash_on_saved_overrides) {
+    std::string path = tempPath();
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
+        ManualOverride overrides;
+        ManualOverride::Entry e;
+        e.buy_price = 10.0;
+        overrides.set("AAPL", e);
+        store.save(broker, bot, {}, &overrides);
+    }
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
+        bool loaded = store.load(broker, bot); // no overrides pointer -- backward compatible call
+        ASSERT_TRUE(loaded);
+    }
+    std::remove(path.c_str());
+}
+
 TEST(save_then_load_round_trips_open_symbol_tabs) {
     std::string path = tempPath();
     {

@@ -52,6 +52,15 @@ public:
         return it->second;
     }
 
+    // Snapshot of every active override, keyed by symbol -- for
+    // persistence (PersistenceStore) to save/restore all of them
+    // across app restarts. Returns a copy for the same reason get()
+    // does: callers shouldn't need to hold the lock while iterating.
+    std::map<std::string, Entry> all() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return overrides_;
+    }
+
 private:
     mutable std::mutex mu_;
     std::map<std::string, Entry> overrides_;

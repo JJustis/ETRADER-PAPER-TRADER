@@ -99,7 +99,8 @@ std::string PersistenceStore::defaultPath() {
 PersistenceStore::PersistenceStore(std::string path) : path_(std::move(path)) {}
 
 void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
-                            const std::vector<std::string>& open_symbols) const {
+                            const std::vector<std::string>& open_symbols,
+                            const ManualOverride* overrides) const {
     json j;
     j["version"] = 1;
 
@@ -110,6 +111,18 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
     j["accounts"] = accountsJson;
     j["open_symbols"] = open_symbols;
     j["current_account"] = broker.current();
+
+    if (overrides) {
+        json overridesJson = json::object();
+        for (auto& [symbol, entry] : overrides->all()) {
+            json e;
+            if (entry.buy_price) e["buy_price"] = *entry.buy_price;
+            if (entry.sell_price) e["sell_price"] = *entry.sell_price;
+            e["dollars"] = entry.dollars;
+            overridesJson[symbol] = e;
+        }
+        j["manual_overrides"] = overridesJson;
+    }
 
     j["bot"] = {
         {"enabled", bot.enabled},
@@ -152,7 +165,8 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
 }
 
 bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot,
-                            std::vector<std::string>* out_open_symbols) const {
+                            std::vector<std::string>* out_open_symbols,
+                            ManualOverride* out_overrides) const {
     std::ifstream in(path_);
     if (!in) return false; // no save file yet -- not an error
 
@@ -173,6 +187,15 @@ bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot,
     }
     if (out_open_symbols && j.contains("open_symbols")) {
         *out_open_symbols = j["open_symbols"].get<std::vector<std::string>>();
+    }
+    if (out_overrides && j.contains("manual_overrides")) {
+        for (auto& [symbol, ej] : j["manual_overrides"].items()) {
+            ManualOverride::Entry entry;
+            if (ej.contains("buy_price")) entry.buy_price = ej["buy_price"].get<double>();
+            if (ej.contains("sell_price")) entry.sell_price = ej["sell_price"].get<double>();
+            entry.dollars = ej.value("dollars", 0.0);
+            out_overrides->set(symbol, entry);
+        }
     }
 
     if (j.contains("bot")) {
