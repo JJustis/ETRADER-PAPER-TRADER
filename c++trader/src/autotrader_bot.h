@@ -175,6 +175,6 @@ private:
                double swing_low_5min = 0.0);
     void sellHigh(const std::string& symbol, Position pos, double swing_high);
     void sellAll(const std::string& symbol, double price, Position pos, const std::string& reason);
-    void consumeDecision(const std::string& symbol);
+    void consumeDecision(const std::string& symbol, double live_price);
     bool standingAutobotOrder(const std::string& symbol, const std::string& side, Order*& out);
 };

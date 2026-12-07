@@ -532,7 +532,7 @@ void AutoTraderBot::sellHigh(const std::string& symbol, Position pos, double swi
     decisions_.submit(sig);
 }
 
-void AutoTraderBot::consumeDecision(const std::string& symbol) {
+void AutoTraderBot::consumeDecision(const std::string& symbol, double live_price) {
     StrategySignal decision = decisions_.decide(symbol);
     if (decision.action == SignalAction::Hold) return;
 
@@ -578,6 +578,21 @@ void AutoTraderBot::consumeDecision(const std::string& symbol) {
         double drift = std::abs(decision.target_price - existing->limit_price) /
                       existing->limit_price;
         if (drift < 0.005) return; // close enough, don't re-place
+
+        // Don't cancel-and-reprice an order that's already fillable
+        // against the current live price -- repricing races the
+        // broker's own matching/fill (Alpaca is async and polled
+        // every 5s; see AlpacaBroker/UiApp::pollRemoteBrokerInBackground),
+        // and cancellation requests tend to land faster than a brief
+        // price touch turns into a confirmed fill, so the order gets
+        // pulled out from under a fill that was already happening.
+        // Let a standing order that's live-matched sit through at
+        // least one more tick before considering it worth repricing.
+        bool alreadyFillable = side == std::string("BUY")
+            ? live_price <= existing->limit_price
+            : live_price >= existing->limit_price;
+        if (alreadyFillable) return;
+
         broker_->cancel(existing->id);
     }
 
@@ -785,7 +800,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         }
         if (haveHigh) {
             sellHigh(symbol, pos, swingHigh);
-            consumeDecision(symbol);
+            consumeDecision(symbol, live_price);
         } else {
             maybeLogStatus(symbol, "holding, not enough swing history for a sell target yet");
         }
@@ -804,7 +819,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         RiskManager::hasPositionCapacity(openPositionCount(), max_positions) &&
         haveAvg && momentumOk && weeklyOk) {
         buyLow(symbol, live_price, swingAvg, sentiment, haveHigh ? swingLow : 0.0);
-        consumeDecision(symbol);
+        consumeDecision(symbol, live_price);
     } else {
         std::ostringstream reasons;
         bool first = true;
