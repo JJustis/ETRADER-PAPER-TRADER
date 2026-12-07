@@ -110,11 +110,62 @@ void AlpacaBroker::loadAccount() {
     std::string accountId = j.value("account_number", "alpaca");
     double cash = std::stod(j.value("cash", "0"));
 
+    // Seed positions from Alpaca's real holdings -- without this, cash
+    // reflects every fill ever recorded against this paper account
+    // (across every previous run) while positions/orders would start
+    // blank every launch, a permanent and confusing mismatch.
+    std::vector<std::pair<std::string, Position>> positions;
+    try {
+        std::string posBody = authedRequest("GET", trading_base_url_ + "/positions");
+        json posArr = json::parse(posBody);
+        if (posArr.is_array()) {
+            for (auto& p : posArr) {
+                Position pos;
+                pos.shares = static_cast<int>(std::stod(p.value("qty", "0")));
+                pos.avg_price = std::stod(p.value("avg_entry_price", "0"));
+                positions.emplace_back(p.value("symbol", ""), pos);
+            }
+        }
+    } catch (...) {
+        // Non-fatal -- mirror just starts with no known positions,
+        // same as before this fix existed.
+    }
+
+    // Seed still-open orders the same way, so a limit order placed in
+    // a previous session (or from Alpaca's own dashboard) is visible
+    // to standingAutobotOrder()/openOrders() instead of being invisible
+    // dead weight reserving cash on Alpaca's side with no local trace.
+    std::vector<Order> openOrdersFromAlpaca;
+    try {
+        std::string ordBody = authedRequest("GET", trading_base_url_ + "/orders?status=open&limit=200");
+        json ordArr = json::parse(ordBody);
+        if (ordArr.is_array()) {
+            for (auto& o : ordArr) {
+                Order order;
+                order.id = o.value("id", "");
+                order.symbol = o.value("symbol", "");
+                std::string side = o.value("side", "buy");
+                order.side = side == "buy" ? "BUY" : "SELL";
+                order.shares = static_cast<int>(std::stod(o.value("qty", "0")));
+                order.limit_price = o.contains("limit_price") && !o["limit_price"].is_null()
+                    ? std::stod(o["limit_price"].get<std::string>()) : 0.0;
+                order.status = "OPEN";
+                order.account = accountId;
+                order.note = "autobot (restored from Alpaca)";
+                if (!order.id.empty() && order.shares > 0) openOrdersFromAlpaca.push_back(order);
+            }
+        }
+    } catch (...) {
+        // Non-fatal -- same tolerance as the positions fetch above.
+    }
+
     std::lock_guard<std::mutex> lk(mu_);
     Account& a = accounts_[accountId.empty() ? "default" : accountId];
     a.name = accountId;
     a.cash = cash;
     a.starting_cash = cash;
+    for (auto& [sym, pos] : positions) a.positions[sym] = pos;
+    for (auto& o : openOrdersFromAlpaca) a.orders.push_back(o);
     current_ = accountId;
     account_loaded_ = true;
 }

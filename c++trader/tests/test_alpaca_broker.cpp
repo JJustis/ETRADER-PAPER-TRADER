@@ -61,6 +61,63 @@ TEST(load_account_seeds_mirror_from_account_response) {
     ASSERT_NEAR(b->acct().cash, 15000.50, 0.001);
 }
 
+TEST(load_account_seeds_existing_positions_from_alpaca) {
+    int call = 0;
+    auto b = makeBroker([&call](const std::string&, const std::string& url,
+                                const std::string&, const std::string&, const std::string&) {
+        ++call;
+        if (url.find("/account") != std::string::npos) {
+            return json({{"account_number", "PA1"}, {"cash", "6000.0"}}).dump();
+        }
+        if (url.find("/positions") != std::string::npos) {
+            json arr = json::array({
+                {{"symbol", "AAPL"}, {"qty", "15"}, {"avg_entry_price", "182.30"}}
+            });
+            return arr.dump();
+        }
+        return json::array().dump(); // /orders?status=open
+    });
+    b->loadAccount();
+    ASSERT_EQ(b->position("AAPL").shares, 15);
+    ASSERT_NEAR(b->position("AAPL").avg_price, 182.30, 0.001);
+}
+
+TEST(load_account_seeds_existing_open_orders_from_alpaca) {
+    auto b = makeBroker([](const std::string&, const std::string& url,
+                           const std::string&, const std::string&, const std::string&) {
+        if (url.find("/account") != std::string::npos) {
+            return json({{"account_number", "PA1"}, {"cash", "8000.0"}}).dump();
+        }
+        if (url.find("/positions") != std::string::npos) {
+            return json::array().dump();
+        }
+        json arr = json::array({
+            {{"id", "existing-order-1"}, {"symbol", "MSFT"}, {"side", "buy"},
+             {"qty", "10"}, {"limit_price", "300.00"}}
+        });
+        return arr.dump();
+    });
+    b->loadAccount();
+    auto open = b->openOrders();
+    ASSERT_EQ(open.size(), 1u);
+    ASSERT_EQ(open[0]->symbol, std::string("MSFT"));
+    ASSERT_EQ(open[0]->id, std::string("existing-order-1"));
+    ASSERT_TRUE(open[0]->note.rfind("autobot", 0) == 0); // standingAutobotOrder() must recognize it
+}
+
+TEST(load_account_tolerates_positions_or_orders_fetch_failure) {
+    auto b = makeBroker([](const std::string&, const std::string& url,
+                           const std::string&, const std::string&, const std::string&) {
+        if (url.find("/account") != std::string::npos) {
+            return json({{"account_number", "PA1"}, {"cash", "5000.0"}}).dump();
+        }
+        throw std::runtime_error("simulated network failure");
+    });
+    b->loadAccount(); // must not throw despite positions/orders fetch failing
+    ASSERT_TRUE(b->isReady());
+    ASSERT_NEAR(b->acct().cash, 5000.0, 0.001);
+}
+
 TEST(submit_limit_throws_when_account_not_loaded) {
     auto b = makeBroker([](const std::string&, const std::string&,
                            const std::string&, const std::string&, const std::string&) {
@@ -100,13 +157,17 @@ TEST(submit_bracket_places_parent_then_reports_unsupported) {
 }
 
 TEST(process_updates_mirror_on_filled_status) {
-    int call = 0;
-    auto b = makeBroker([&call](const std::string&, const std::string& url,
-                                const std::string&, const std::string&, const std::string&) {
-        ++call;
-        if (call == 1) return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
-        if (call == 2) return json({{"id", "ord1"}, {"status", "new"}}).dump();
-        // process() GET /orders
+    auto b = makeBroker([](const std::string& method, const std::string& url,
+                           const std::string&, const std::string&, const std::string&) {
+        if (url.find("/account") != std::string::npos) {
+            return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+        }
+        if (url.find("/positions") != std::string::npos) return json::array().dump();
+        if (url.find("status=open") != std::string::npos) return json::array().dump();
+        if (method == "POST" && url.find("/orders") != std::string::npos) {
+            return json({{"id", "ord1"}, {"status", "new"}}).dump();
+        }
+        // process() GET /orders?symbols=...
         json arr = json::array({
             {{"id", "ord1"}, {"status", "filled"},
              {"filled_avg_price", "101.50"}, {"filled_qty", "10"}}
@@ -124,11 +185,13 @@ TEST(process_updates_mirror_on_filled_status) {
 }
 
 TEST(process_ignores_orders_this_mirror_never_placed) {
-    int call = 0;
-    auto b = makeBroker([&call](const std::string&, const std::string&,
-                                const std::string&, const std::string&, const std::string&) {
-        ++call;
-        if (call == 1) return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+    auto b = makeBroker([](const std::string&, const std::string& url,
+                           const std::string&, const std::string&, const std::string&) {
+        if (url.find("/account") != std::string::npos) {
+            return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+        }
+        if (url.find("/positions") != std::string::npos) return json::array().dump();
+        if (url.find("status=open") != std::string::npos) return json::array().dump();
         json arr = json::array({
             {{"id", "not-ours"}, {"status", "filled"},
              {"filled_avg_price", "50.0"}, {"filled_qty", "5"}}
@@ -141,12 +204,16 @@ TEST(process_ignores_orders_this_mirror_never_placed) {
 }
 
 TEST(cancel_marks_order_cancelled_on_success) {
-    int call = 0;
-    auto b = makeBroker([&call](const std::string&, const std::string&,
-                                const std::string&, const std::string&, const std::string&) {
-        ++call;
-        if (call == 1) return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
-        if (call == 2) return json({{"id", "ord1"}, {"status", "new"}}).dump();
+    auto b = makeBroker([](const std::string& method, const std::string& url,
+                           const std::string&, const std::string&, const std::string&) {
+        if (url.find("/account") != std::string::npos) {
+            return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+        }
+        if (url.find("/positions") != std::string::npos) return json::array().dump();
+        if (url.find("status=open") != std::string::npos) return json::array().dump();
+        if (method == "POST" && url.find("/orders") != std::string::npos) {
+            return json({{"id", "ord1"}, {"status", "new"}}).dump();
+        }
         return std::string(""); // DELETE response body unused
     });
     b->loadAccount();

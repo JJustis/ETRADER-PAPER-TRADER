@@ -393,21 +393,22 @@ void AutoTraderBot::trackFills(const std::string& symbol) {
 
 void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
                            double swing_avg, int sentiment, double swing_low_5min) {
-    double cap = swing_avg * (1.0 - swingBufferPct());
-    cap = std::round(cap * 100.0) / 100.0;
-
     double low120, high120;
     bool have120 = recentRange120s(symbol, low120, high120);
 
-    // Lowball floor: the buy target is never allowed below the actual
-    // lowest real print seen in the last 5 minutes -- no averaging,
-    // no discount past that floor, since a cap below the real 5-min
-    // low isn't "aggressive," it's resting an order against a price
-    // that was never actually reached. If a standing buy order for
-    // this symbol has gone unfilled for 300s at that floor, relax it:
-    // fall back to the (necessarily higher, more reachable) 120s low
-    // instead, so a stale order isn't left resting forever against a
-    // floor the market has since moved away from.
+    // Lowball target: aim directly at the actual lowest real print
+    // seen in the last 5 minutes (never below it -- that would be
+    // resting an order against a price that was never reached). This
+    // replaces an earlier version that only used the swing-average-
+    // derived cap (swing_avg * (1 - buffer)) as the target and treated
+    // the 5min low purely as a floor that cap rarely needed, which in
+    // practice left the buy price sitting near the average/high end
+    // of the range instead of near the real low -- "highballing" the
+    // lowball. If a standing buy order for this symbol has gone
+    // unfilled for 300s at the 5min-low target, relax to the
+    // (necessarily higher, more reachable) 120s low instead, so a
+    // stale order isn't left resting forever against a price the
+    // market has since moved away from.
     bool useRelaxedFloor = false;
     {
         Order* standing = nullptr;
@@ -416,22 +417,26 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
             useRelaxedFloor = true;
         }
     }
-    double floor = 0.0;
+    double target = 0.0;
     if (useRelaxedFloor && have120) {
-        floor = low120;
+        target = low120;
     } else if (swing_low_5min > 0) {
-        floor = swing_low_5min;
+        target = swing_low_5min;
+    } else {
+        // No 5min low available yet (still warming up) -- fall back
+        // to the swing-average-derived cap, the only statistic on
+        // hand.
+        target = swing_avg * (1.0 - swingBufferPct());
     }
-    if (floor > 0 && cap < floor) {
-        cap = std::round(floor * 100.0) / 100.0;
-    }
+    double cap = std::round(target * 100.0) / 100.0;
 
-    // Reachability guard: even after flooring, a cap derived from the
-    // swing average could still rest meaningfully ABOVE both windows
-    // (nothing to fix there -- that's just a less aggressive buy) or,
-    // in degenerate cases, below the 120s low with no 5min data to
-    // floor against. The 0.1% tolerance absorbs ordinary
-    // averaging-lag noise between the two statistics.
+    // Reachability guard: cap should land at or just above the 120s
+    // low (the GA buffer/relaxation above already keeps it there in
+    // normal operation) -- this only catches a cap resting
+    // meaningfully below the 120s low, which would mean the 5min-low
+    // target is stale/unreachable rather than a real current dip. The
+    // 0.1% tolerance absorbs ordinary averaging-lag noise between the
+    // two statistics.
     if (have120 && cap < low120 * (1.0 - 0.001)) {
         char buf[200];
         std::snprintf(buf, sizeof(buf),

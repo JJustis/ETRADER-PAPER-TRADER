@@ -45,8 +45,14 @@ class AlpacaBroker : public BrokerInterface {
 public:
     explicit AlpacaBroker(AlpacaConfig config, double mirror_starting_cash = 10000.0);
 
-    // Pulls the account's real cash/equity and seeds the local mirror
-    // — call once after construction before any trading call.
+    // Pulls the account's real cash/equity AND seeds the local mirror
+    // with every currently-open position and open order already on
+    // Alpaca's books (from this or any previous session/run) — call
+    // once after construction before any trading call. Without this,
+    // the mirror's cash reflects Alpaca's full real history (every
+    // fill ever recorded against this paper account) while positions/
+    // orders would start blank, producing a permanent, confusing
+    // mismatch between "cash spent" and "what's actually held."
     void loadAccount();
     bool isReady() const { return account_loaded_; }
 
