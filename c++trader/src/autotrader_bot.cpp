@@ -421,7 +421,8 @@ void AutoTraderBot::trackFills(const std::string& symbol) {
 }
 
 void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
-                           double swing_avg, int sentiment, double swing_low_5min) {
+                           double swing_avg, int sentiment, double swing_low_5min,
+                           double swing_high, bool have_high) {
     double low120, high120;
     bool have120 = recentRange120s(symbol, low120, high120);
 
@@ -473,6 +474,29 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
             "low $%.2f \xE2\x80\x94 unreachable, not a real dip", cap, low120);
         maybeLogStatus(symbol, buf);
         return;
+    }
+
+    // Loss-guaranteed guard: sellHigh() will eventually rest its exit
+    // at swing_high (see its own comment -- the real high itself, no
+    // discount). If that's already at or barely above this buy's cap,
+    // the position would open with no real room for a profitable
+    // exit -- buying now would mean immediately needing a NEW high to
+    // form before there's anywhere to sell for a gain, which is a bet
+    // on a future move rather than "this is a real swing-range entry."
+    // Requires at least swingBufferPct() of headroom between cap and
+    // the current swing high, the same margin the strategy already
+    // uses elsewhere, rather than a separate arbitrary threshold.
+    if (have_high) {
+        double minViableHigh = cap * (1.0 + swingBufferPct());
+        if (swing_high <= minViableHigh) {
+            char buf[200];
+            std::snprintf(buf, sizeof(buf),
+                "skipping buy: swing high $%.2f leaves no real profit room "
+                "above cap $%.2f \xE2\x80\x94 would be a losing setup from the start",
+                swing_high, cap);
+            maybeLogStatus(symbol, buf);
+            return;
+        }
     }
 
     int shares = static_cast<int>(trade_dollars / cap);
@@ -942,7 +966,8 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!dataStale && sentiment >= minSentiment &&
         RiskManager::hasPositionCapacity(openPositionCount(), max_positions) &&
         haveAvg && momentumOk && weeklyOk) {
-        buyLow(symbol, live_price, swingAvg, sentiment, haveHigh ? swingLow : 0.0);
+        buyLow(symbol, live_price, swingAvg, sentiment, haveHigh ? swingLow : 0.0,
+              swingHigh, haveHigh);
         consumeDecision(symbol, live_price);
     } else {
         std::ostringstream reasons;

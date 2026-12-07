@@ -17,6 +17,7 @@
 #include "risk/AccountRiskManager.h"
 #include "brokers/AlpacaBroker.h"
 #include "strategies/ClassicSwingBot.h"
+#include "strategies/VolAdaptiveBot.h"
 #include <memory>
 #include <vector>
 
@@ -72,6 +73,9 @@ int main() {
     // whichever broker was active at construction time.
     ClassicSwingBot classicBot(broker, market, marketCache);
     app.registerClassicBot(classicBot);
+
+    VolAdaptiveBot volBot(broker, market, marketCache);
+    app.registerVolAdaptiveBot(volBot);
 
     // Alpaca brokers are only registered as selectable if credentials
     // are actually configured (~/.cpptrader_alpaca.json) -- no

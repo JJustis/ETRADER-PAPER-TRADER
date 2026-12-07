@@ -90,29 +90,53 @@ void UiApp::registerClassicBot(ClassicSwingBot& classic) {
     };
 }
 
+void UiApp::registerVolAdaptiveBot(VolAdaptiveBot& vol) {
+    vol_bot_ = &vol;
+    vol_bot_->open_symbol_cb = [this](const std::string& sym, bool select) {
+        postToMainThread([this, sym, select]() { openSymbol(sym, select); });
+    };
+}
+
 void UiApp::drawStrategySelector() {
-    if (!classic_bot_) return; // feature not registered -- behave exactly as before
+    if (!classic_bot_ && !vol_bot_) return; // neither optional strategy registered -- behave exactly as before
     ImGui::SameLine(0, 24);
     ImGui::TextDisabled("Strategy:");
     ImGui::SameLine();
-    const char* label = use_classic_strategy_ ? "Classic (Python port)" : "Current";
+    auto labelFor = [](ActiveStrategy s) {
+        switch (s) {
+            case ActiveStrategy::Classic: return "Classic (Python port)";
+            case ActiveStrategy::VolAdaptive: return "Vol-Adaptive";
+            default: return "Current";
+        }
+    };
     ImGui::SetNextItemWidth(170);
-    if (ImGui::BeginCombo("##strategy_select", label)) {
-        bool currentSelected = !use_classic_strategy_;
-        if (ImGui::Selectable("Current", currentSelected)) use_classic_strategy_ = false;
+    if (ImGui::BeginCombo("##strategy_select", labelFor(active_strategy_))) {
+        bool currentSelected = active_strategy_ == ActiveStrategy::Current;
+        if (ImGui::Selectable("Current", currentSelected)) active_strategy_ = ActiveStrategy::Current;
         if (currentSelected) ImGui::SetItemDefaultFocus();
-        bool classicSelected = use_classic_strategy_;
-        if (ImGui::Selectable("Classic (Python port)", classicSelected)) use_classic_strategy_ = true;
-        if (classicSelected) ImGui::SetItemDefaultFocus();
+
+        if (classic_bot_) {
+            bool classicSelected = active_strategy_ == ActiveStrategy::Classic;
+            if (ImGui::Selectable("Classic (Python port)", classicSelected)) active_strategy_ = ActiveStrategy::Classic;
+            if (classicSelected) ImGui::SetItemDefaultFocus();
+        }
+        if (vol_bot_) {
+            bool volSelected = active_strategy_ == ActiveStrategy::VolAdaptive;
+            if (ImGui::Selectable("Vol-Adaptive", volSelected)) active_strategy_ = ActiveStrategy::VolAdaptive;
+            if (volSelected) ImGui::SetItemDefaultFocus();
+        }
         ImGui::EndCombo();
     }
     Theme::hint("\"Current\" is the swing-range strategy as it's evolved in this "
-               "C++ port (blended lowball target, trend-reversal trailing stop, "
+               "C++ port (5min-low/high targeting, trend-reversal trailing stop, "
                "account-wide risk limits). \"Classic\" is a verbatim port of the "
                "original Python app's strategy, before those changes -- plain "
                "swing-high/low targeting and a straightforward percentage "
-               "stop-loss, for a side-by-side comparison. Switching does not "
-               "affect open positions/orders from either bot.");
+               "stop-loss. \"Vol-Adaptive\" scales buy/sell targets to each "
+               "symbol's own recent volatility instead of a fixed buffer %, and "
+               "refuses to buy unless the implied spread clears a minimum "
+               "profit threshold. Switching does not affect open positions/"
+               "orders from any of the three bots.");
 }
 
 void UiApp::pollRemoteBrokerInBackground() {
@@ -283,14 +307,21 @@ void UiApp::tick(double dt) {
         bot_tick_accum_ = 0;
         // Only one strategy evaluates per tick -- whichever the
         // dropdown has selected. Switching strategies does not touch
-        // either bot's existing open orders/positions; it only
-        // changes which one keeps acting going forward.
-        if (use_classic_strategy_ && classic_bot_) {
+        // any bot's existing open orders/positions; it only changes
+        // which one keeps acting going forward.
+        if (active_strategy_ == ActiveStrategy::Classic && classic_bot_) {
             classic_bot_->maybeDiscover();
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
                 classic_bot_->evaluate(sym, it->second);
+            }
+        } else if (active_strategy_ == ActiveStrategy::VolAdaptive && vol_bot_) {
+            vol_bot_->maybeDiscover();
+            for (auto& [sym, s] : symbols_) {
+                auto it = last_prices_.find(sym);
+                if (it == last_prices_.end()) continue;
+                vol_bot_->evaluate(sym, it->second);
             }
         } else {
             bot_.maybeDiscover();
@@ -613,8 +644,96 @@ void UiApp::drawClassicBotPanel() {
     ImGui::EndChild();
 }
 
+void UiApp::drawVolAdaptiveBotPanel() {
+    ImGui::BeginChild("vol_bot_panel", ImVec2(0, 260), true);
+    ImGui::TextColored(Theme::AccentAlt, "Vol-Adaptive Bot");
+
+    ImGui::TextColored(vol_bot_->enabled ? Theme::Up : Theme::FgDim,
+                       vol_bot_->enabled ? "\xE2\x97\x8F RUNNING" : "\xE2\x97\x8F OFF");
+    ImGui::SameLine();
+    bool wasEnabled = vol_bot_->enabled;
+    bool clicked = wasEnabled ? Theme::dangerButton("STOP BOT")
+                              : Theme::buyButton("START BOT");
+    if (clicked) vol_bot_->enabled = !vol_bot_->enabled;
+    Theme::hint(wasEnabled
+        ? "Stops the bot. Open orders stay open; it just won't place new ones."
+        : "Starts the volatility-adaptive auto-trader with the settings below.");
+
+    ImGui::SameLine(0, 20);
+
+    auto labeledField = [](const char* label, const char* fieldId,
+                           double* value, float width, const char* fmt) {
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(width);
+        ImGui::InputDouble(fieldId, value, 0, 0, fmt);
+    };
+
+    labeledField("Trade size $", "##vtradesize", &vol_bot_->trade_dollars, 90, "%.0f");
+    ImGui::SameLine(0, 16);
+    labeledField("Min profit %", "##vminprofit", &vol_bot_->min_profit_pct, 70, "%.2f");
+    Theme::hint("A symbol is skipped entirely unless the implied spread "
+               "between its volatility-scaled buy and sell targets clears "
+               "this percent -- \"too calm right now to trade profitably,\" "
+               "not a forced thin trade. This is what guarantees a real "
+               "profit margin exists before any order is placed.");
+    ImGui::SameLine(0, 16);
+    labeledField("Profit lock $", "##vprofitlock", &vol_bot_->profit_lock_dollars, 80, "%.2f");
+
+    labeledField("k (buy)", "##vkbuy", &vol_bot_->k_buy, 60, "%.2f");
+    Theme::hint("Buy target = average - (volatility%% * k_buy). Higher = "
+               "lowballs further below average for the same measured "
+               "volatility.");
+    ImGui::SameLine(0, 16);
+    labeledField("k (sell)", "##vksell", &vol_bot_->k_sell, 60, "%.2f");
+    Theme::hint("Sell target = average + (volatility%% * k_sell). Higher = "
+               "highballs further above average for the same measured "
+               "volatility.");
+    ImGui::SameLine(0, 16);
+    labeledField("Trailing k", "##vtrailk", &vol_bot_->trailing_stop_k, 60, "%.2f");
+    Theme::hint("Trailing stop threshold = volatility%% * this. Scales with "
+               "each symbol's own volatility instead of a fixed dollar/"
+               "percent amount.");
+
+    ImGui::TextUnformatted("Max pos");
+    ImGui::SameLine();
+    int maxpos = vol_bot_->max_positions;
+    ImGui::SetNextItemWidth(60);
+    if (ImGui::InputInt("##vmaxpos", &maxpos, 0, 0)) {
+        vol_bot_->max_positions = std::max(1, maxpos);
+    }
+    ImGui::SameLine(0, 16);
+    labeledField("Panic $", "##vpanicdollars", &vol_bot_->panic_loss_dollars, 90, "%.2f");
+    ImGui::SameLine(0, 16);
+    bool discover = vol_bot_->auto_discover;
+    if (ImGui::Checkbox("Auto-discover##vol", &discover)) vol_bot_->auto_discover = discover;
+
+    ImGui::TextWrapped(
+        "Strategy: volatility-adaptive mean reversion \xE2\x80\x94 measures each "
+        "symbol's own realized volatility (average absolute %%-move per "
+        "sample over the last %.0fmin) and scales the buy/sell targets from "
+        "it, instead of a fixed discount/premium that's too tight for a "
+        "choppy stock and needlessly wide for a calm one. A symbol is only "
+        "traded if the implied spread between its buy and sell targets "
+        "clears %.2f%% -- otherwise it's skipped as too calm right now, "
+        "rather than forcing a thin or negative-edge trade. Trailing stop "
+        "and the minimum-profit floor both scale with the same volatility "
+        "measurement. Hard exits: profit-lock at $%.2f, panic at %.1f%% / "
+        "$%.2f, and a max hold time of %.0fs regardless of P/L direction.",
+        vol_bot_->vol_window_sec / 60.0, vol_bot_->min_profit_pct,
+        vol_bot_->profit_lock_dollars, vol_bot_->panic_loss_pct,
+        vol_bot_->panic_loss_dollars, vol_bot_->max_hold_sec);
+
+    ImGui::Separator();
+    ImGui::BeginChild("vol_bot_log", ImVec2(0, 0), false);
+    for (auto& line : vol_bot_->log) ImGui::TextUnformatted(line.c_str());
+    ImGui::EndChild();
+    ImGui::EndChild();
+}
+
 void UiApp::drawDashboard() {
-    if (use_classic_strategy_ && classic_bot_) drawClassicBotPanel();
+    if (active_strategy_ == ActiveStrategy::Classic && classic_bot_) drawClassicBotPanel();
+    else if (active_strategy_ == ActiveStrategy::VolAdaptive && vol_bot_) drawVolAdaptiveBotPanel();
     else drawBotPanel();
 
     Account& a = broker_->acct();

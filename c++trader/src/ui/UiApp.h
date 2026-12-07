@@ -5,6 +5,7 @@
 #include "core/DecisionManager.h"
 #include "autotrader_bot.h"
 #include "strategies/ClassicSwingBot.h"
+#include "strategies/VolAdaptiveBot.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -85,6 +86,11 @@ public:
     // called, the UI behaves exactly as before this feature existed.
     void registerClassicBot(ClassicSwingBot& classic);
 
+    // Third strategy option: volatility-adaptive mean reversion (see
+    // VolAdaptiveBot's header comment). Same optional-registration
+    // pattern as registerClassicBot().
+    void registerVolAdaptiveBot(VolAdaptiveBot& vol);
+
     void openSymbol(const std::string& symbol, bool select);
     std::set<std::string> openSymbols();
 
@@ -125,9 +131,12 @@ private:
     void pollRemoteBrokerInBackground();
 
     ClassicSwingBot* classic_bot_ = nullptr; // nullptr unless registerClassicBot() was called
-    bool use_classic_strategy_ = false;      // which bot's evaluate()/maybeDiscover() runs each tick
+    VolAdaptiveBot* vol_bot_ = nullptr;      // nullptr unless registerVolAdaptiveBot() was called
+    enum class ActiveStrategy { Current, Classic, VolAdaptive };
+    ActiveStrategy active_strategy_ = ActiveStrategy::Current;
     void drawStrategySelector();
     void drawClassicBotPanel();
+    void drawVolAdaptiveBotPanel();
 
     void requestQuote(const std::string& symbol, bool full);
     void drawDashboard();

@@ -36,6 +36,7 @@ add_executable(cpptrader
     src/autotrader_bot.cpp
     src/strategies/GeneticTuner.cpp
     src/strategies/ClassicSwingBot.cpp
+    src/strategies/VolAdaptiveBot.cpp
     src/ui/UiApp.cpp
     src/brokers/OAuth1.cpp
     src/brokers/EtradeBroker.cpp

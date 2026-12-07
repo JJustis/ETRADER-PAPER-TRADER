@@ -218,7 +218,7 @@ private:
     // orders, after decide() has had a chance to weigh this
     // strategy's signal against any others registered for the symbol.
     void buyLow(const std::string& symbol, double live_price, double swing_avg, int sentiment,
-               double swing_low_5min = 0.0);
+               double swing_low_5min = 0.0, double swing_high = 0.0, bool have_high = false);
     void sellHigh(const std::string& symbol, Position pos, double swing_high);
     void sellAll(const std::string& symbol, double price, Position pos, const std::string& reason);
     void consumeDecision(const std::string& symbol, double live_price);
