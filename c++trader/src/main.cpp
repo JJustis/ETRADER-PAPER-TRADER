@@ -25,6 +25,13 @@ static void glfwErrorCallback(int error, const char* description) {
     std::fprintf(stderr, "GLFW error %d: %s\n", error, description);
 }
 
+static std::string hhmmssForLog() {
+    auto t = std::time(nullptr);
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", std::localtime(&t));
+    return buf;
+}
+
 int main() {
     glfwSetErrorCallback(glfwErrorCallback);
     if (!glfwInit()) return 1;
@@ -103,7 +110,19 @@ int main() {
             // what actually switches the live pointer.
             app.setBroker(*alpacaPaper);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "Alpaca paper account load failed: %s\n", e.what());
+            // Logged to the bot's own log (visible in the UI on
+            // launch), not just stderr -- a GUI app launched without a
+            // visible terminal (desktop icon, background launcher)
+            // would otherwise silently lose Alpaca Paper from the
+            // broker dropdown with zero indication why, which is
+            // exactly what happened: Alpaca's account endpoint can
+            // transiently fail (rate limiting, a network blip) and
+            // the only trace was an fprintf nobody could see.
+            std::string msg = std::string("Alpaca Paper failed to load: ") + e.what() +
+                " \xE2\x80\x94 not available in the Broker dropdown this session. "
+                "Restart the app to retry.";
+            std::fprintf(stderr, "%s\n", msg.c_str());
+            bot.log.push_front(hhmmssForLog() + "  " + msg);
         }
 
         AlpacaConfig liveCfg = paperCfg;
@@ -113,6 +132,12 @@ int main() {
             alpacaLive->loadAccount();
             app.registerBroker("Alpaca LIVE (real money)", *alpacaLive, /*is_remote=*/true);
         } catch (const std::exception& e) {
+            // Unlike the paper failure above, a live-account load
+            // failure is routine and expected for anyone who only has
+            // paper-trading keys (Alpaca returns 401 for a paper key
+            // used against the live endpoint) -- stderr-only is fine
+            // here, logging it to the UI would just be noise on every
+            // normal launch.
             std::fprintf(stderr, "Alpaca live account load failed: %s\n", e.what());
         }
     }
