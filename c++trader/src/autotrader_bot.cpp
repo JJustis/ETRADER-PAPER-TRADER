@@ -751,8 +751,77 @@ AutoTraderBot::Snapshot AutoTraderBot::snapshot(const std::string& symbol) {
     return snap;
 }
 
+void AutoTraderBot::handleManualOverride(const std::string& symbol, double live_price, Position pos) {
+    auto ov = overrides_->get(symbol);
+    if (!ov) return; // caller already checked, but stay safe if it changed between the two calls
+
+    if (pos.shares > 0) {
+        // Holding -- maintain a resting SELL at the override price for
+        // the full position, if one was set. No profit-lock/panic/TP
+        // logic applies while an override is active: the user's fixed
+        // price IS the exit plan.
+        if (!ov->sell_price) return;
+        double target = std::round(*ov->sell_price * 100.0) / 100.0;
+        Order* existing = nullptr;
+        if (standingAutobotOrder(symbol, "SELL", existing)) {
+            if (live_price >= existing->limit_price) return; // already fillable -- let it sit
+            if (std::abs(target - existing->limit_price) < 0.005) return;
+            broker_->cancel(existing->id);
+        }
+        try {
+            broker_->submitLimit(symbol, "SELL", pos.shares, target, "", "autobot (manual override)");
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "MANUAL OVERRIDE: SELL %d %s @ $%.2f (fixed)",
+                         pos.shares, symbol.c_str(), target);
+            note(buf);
+        } catch (const std::exception& e) {
+            note("MANUAL OVERRIDE SELL failed " + symbol + ": " + e.what());
+        }
+        return;
+    }
+
+    // Flat -- maintain a resting BUY at the override price, sized to
+    // the override's own dollar amount (NOT trade_dollars -- "only
+    // trade for the alloted amount" was explicit).
+    if (!ov->buy_price || ov->dollars <= 0) return;
+    double cap = std::round(*ov->buy_price * 100.0) / 100.0;
+    int shares = static_cast<int>(ov->dollars / cap);
+    if (shares <= 0) return;
+
+    Order* existing = nullptr;
+    if (standingAutobotOrder(symbol, "BUY", existing)) {
+        if (live_price <= existing->limit_price) return; // already fillable -- let it sit
+        if (std::abs(cap - existing->limit_price) < 0.005) return;
+        broker_->cancel(existing->id);
+    }
+    double cost = shares * cap;
+    if (cost > broker_->acct().cash) return; // insufficient cash -- quietly wait, same as normal buyLow
+    try {
+        broker_->submitLimit(symbol, "BUY", shares, cap, "", "autobot (manual override)");
+        char buf[180];
+        std::snprintf(buf, sizeof(buf), "MANUAL OVERRIDE: BUY %d %s @ $%.2f (fixed, $%.2f alloted)",
+                     shares, symbol.c_str(), cap, ov->dollars);
+        note(buf);
+    } catch (const std::exception& e) {
+        note("MANUAL OVERRIDE BUY failed " + symbol + ": " + e.what());
+    }
+}
+
 void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!enabled || live_price <= 0) return;
+
+    // Manual override replaces this bot's own decision for this
+    // symbol entirely -- checked before any of the normal swing/
+    // staleness/sentiment logic below, since a user-set fixed price
+    // doesn't depend on any of that and should never be second-guessed
+    // by it.
+    if (overrides_) {
+        auto ov = overrides_->get(symbol);
+        if (ov) {
+            handleManualOverride(symbol, live_price, broker_->position(symbol));
+            return;
+        }
+    }
     // Phase 3 safety requirement: never treat stale/missing data as a
     // valid trading opportunity. Exits (sell/panic-sell/force-exit)
     // are still allowed on stale data below — getting out of a

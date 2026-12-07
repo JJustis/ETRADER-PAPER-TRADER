@@ -4,6 +4,7 @@
 #include "../market/MarketCache.h"
 #include "GeneticTuner.h"
 #include "Strategy.h"
+#include "../core/ManualOverride.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -61,12 +62,18 @@ public:
     void evaluate(const std::string& symbol, double live_price) override;
     void maybeDiscover();
 
+    // Shared account-wide manual override (see ManualOverride.h) --
+    // not wired up unless main.cpp calls this.
+    void setManualOverride(ManualOverride& overrides) { overrides_ = &overrides; }
+
     bool isEnabled() const override { return enabled; }
     void setEnabled(bool e) override { enabled = e; }
     std::string name() const override { return "ClassicSwing"; }
 
 private:
     BrokerInterface& broker_;
+    ManualOverride* overrides_ = nullptr;
+    void handleManualOverride(const std::string& symbol, double live_price, Position pos);
     MarketData& market_;
     MarketCache& market_cache_;
     std::mutex mu_;

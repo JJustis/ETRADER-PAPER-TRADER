@@ -73,6 +73,7 @@ add_executable(cpptrader_tests
     tests/test_oauth1.cpp
     tests/test_persistence_store.cpp
     tests/test_account_risk_manager.cpp
+    tests/test_manual_override.cpp
     tests/test_alpaca_broker.cpp
     src/market/MarketData.cpp
     src/brokers/PaperBroker.cpp

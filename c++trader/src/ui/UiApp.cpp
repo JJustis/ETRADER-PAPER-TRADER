@@ -57,6 +57,7 @@ UiApp::UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot,
         postToMainThread([this, sym, select]() { openSymbol(sym, select); });
     };
     bot_.open_symbols_cb = [this]() { return openSymbols(); };
+    bot_.setManualOverride(manual_overrides_);
 }
 
 void UiApp::setBroker(BrokerInterface& broker) {
@@ -88,10 +89,12 @@ void UiApp::registerClassicBot(ClassicSwingBot& classic) {
     classic_bot_->open_symbol_cb = [this](const std::string& sym, bool select) {
         postToMainThread([this, sym, select]() { openSymbol(sym, select); });
     };
+    classic_bot_->setManualOverride(manual_overrides_);
 }
 
 void UiApp::registerVolAdaptiveBot(VolAdaptiveBot& vol) {
     vol_bot_ = &vol;
+    vol_bot_->setManualOverride(manual_overrides_);
     vol_bot_->open_symbol_cb = [this](const std::string& sym, bool select) {
         postToMainThread([this, sym, select]() { openSymbol(sym, select); });
     };
@@ -882,6 +885,30 @@ void UiApp::drawDashboard() {
                         while (bot_.log.size() > 200) bot_.log.pop_back();
                     }
                 }
+                ImGui::Separator();
+                bool hasOverride = manual_overrides_.has(sym);
+                if (ImGui::MenuItem(hasOverride ? "Edit manual override..." : "Set manual override...")) {
+                    override_editing_symbol_ = sym;
+                    override_buy_buf_[0] = '\0';
+                    override_sell_buf_[0] = '\0';
+                    override_dollars_buf_[0] = '\0';
+                    auto existing = manual_overrides_.get(sym);
+                    if (existing) {
+                        if (existing->buy_price) {
+                            std::snprintf(override_buy_buf_, sizeof(override_buy_buf_), "%.2f", *existing->buy_price);
+                        }
+                        if (existing->sell_price) {
+                            std::snprintf(override_sell_buf_, sizeof(override_sell_buf_), "%.2f", *existing->sell_price);
+                        }
+                        std::snprintf(override_dollars_buf_, sizeof(override_dollars_buf_), "%.2f", existing->dollars);
+                    }
+                    ImGui::OpenPopup("manual_override_modal");
+                }
+                if (hasOverride && ImGui::MenuItem("Clear manual override")) {
+                    manual_overrides_.clear(sym);
+                    bot_.log.push_front("MANUAL OVERRIDE cleared for " + sym);
+                    while (bot_.log.size() > 200) bot_.log.pop_back();
+                }
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -914,6 +941,60 @@ void UiApp::drawDashboard() {
                                "%+.2f", u);
         }
         ImGui::EndTable();
+    }
+
+    drawManualOverrideModal();
+}
+
+void UiApp::drawManualOverrideModal() {
+    if (ImGui::BeginPopupModal("manual_override_modal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Manual override: %s", override_editing_symbol_.c_str());
+        Theme::hint("Overrides EVERY bot's own buy/sell decisions for this "
+                   "symbol -- while active, the active strategy (Current/"
+                   "Classic/Vol-Adaptive, whichever is selected) only places "
+                   "orders at these exact prices, sized to the dollar amount "
+                   "below, regardless of its normal swing/volatility targeting.");
+        ImGui::Separator();
+
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText("Buy price $ (optional)", override_buy_buf_, sizeof(override_buy_buf_));
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText("Sell price $ (optional)", override_sell_buf_, sizeof(override_sell_buf_));
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText("Alloted $ (for the buy)", override_dollars_buf_, sizeof(override_dollars_buf_));
+        Theme::hint("Only this many dollars will be spent on the fixed buy "
+                   "price -- the bot will not use its normal trade-size "
+                   "setting for this symbol while the override is active.");
+
+        ImGui::Separator();
+        if (Theme::buyButton("Save", ImVec2(100, 0))) {
+            ManualOverride::Entry entry;
+            try {
+                if (override_buy_buf_[0] != '\0') entry.buy_price = std::stod(override_buy_buf_);
+                if (override_sell_buf_[0] != '\0') entry.sell_price = std::stod(override_sell_buf_);
+                if (override_dollars_buf_[0] != '\0') entry.dollars = std::stod(override_dollars_buf_);
+            } catch (...) {
+                // Malformed number -- entry keeps whatever parsed
+                // successfully before the bad field; the save below
+                // still proceeds rather than silently discarding valid
+                // fields alongside an invalid one.
+            }
+            manual_overrides_.set(override_editing_symbol_, entry);
+            std::string buyStr = entry.buy_price ? ("$" + std::to_string(*entry.buy_price)) : "none";
+            std::string sellStr = entry.sell_price ? ("$" + std::to_string(*entry.sell_price)) : "none";
+            char buf[220];
+            std::snprintf(buf, sizeof(buf),
+                "MANUAL OVERRIDE set for %s: buy=%s sell=%s alloted=$%.2f",
+                override_editing_symbol_.c_str(), buyStr.c_str(), sellStr.c_str(), entry.dollars);
+            bot_.log.push_front(buf);
+            while (bot_.log.size() > 200) bot_.log.pop_back();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(100, 0))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
 }
 

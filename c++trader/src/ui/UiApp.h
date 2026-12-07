@@ -138,6 +138,21 @@ private:
     void drawClassicBotPanel();
     void drawVolAdaptiveBotPanel();
 
+    // Manual price override (see ManualOverride.h), set from the
+    // Positions table's right-click menu. Shared across all three
+    // bots -- owned here since UiApp is what wires up every bot and
+    // broker, same role as registered_brokers_ etc.
+    ManualOverride manual_overrides_;
+    // Modal state for the "Set manual override" popup -- which symbol
+    // it's currently editing (empty = not open) and the raw text
+    // fields, since ImGui's InputText needs a persistent char buffer,
+    // not a value re-initialized every frame.
+    std::string override_editing_symbol_;
+    char override_buy_buf_[32] = "";
+    char override_sell_buf_[32] = "";
+    char override_dollars_buf_[32] = "";
+    void drawManualOverrideModal();
+
     void requestQuote(const std::string& symbol, bool full);
     void drawDashboard();
     void drawSymbolTab(SymbolState& s);

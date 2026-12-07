@@ -449,8 +449,66 @@ void ClassicSwingBot::sellAll(const std::string& symbol, double price, Position 
     }
 }
 
+void ClassicSwingBot::handleManualOverride(const std::string& symbol, double live_price, Position pos) {
+    auto ov = overrides_->get(symbol);
+    if (!ov) return;
+
+    if (pos.shares > 0) {
+        if (!ov->sell_price) return;
+        double target = std::round(*ov->sell_price * 100.0) / 100.0;
+        Order* existing = nullptr;
+        if (standingAutobotOrder(symbol, "SELL", existing)) {
+            if (live_price >= existing->limit_price) return;
+            if (std::abs(target - existing->limit_price) < 0.005) return;
+            broker_.cancel(existing->id);
+        }
+        try {
+            broker_.submitLimit(symbol, "SELL", pos.shares, target, "", "autobot (manual override)");
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "MANUAL OVERRIDE: SELL %d %s @ $%.2f (fixed)",
+                         pos.shares, symbol.c_str(), target);
+            note(buf);
+        } catch (const std::exception& e) {
+            note("MANUAL OVERRIDE SELL failed " + symbol + ": " + e.what());
+        }
+        return;
+    }
+
+    if (!ov->buy_price || ov->dollars <= 0) return;
+    double cap = std::round(*ov->buy_price * 100.0) / 100.0;
+    int shares = static_cast<int>(ov->dollars / cap);
+    if (shares <= 0) return;
+
+    Order* existing = nullptr;
+    if (standingAutobotOrder(symbol, "BUY", existing)) {
+        if (live_price <= existing->limit_price) return;
+        if (std::abs(cap - existing->limit_price) < 0.005) return;
+        broker_.cancel(existing->id);
+    }
+    double cost = shares * cap;
+    if (cost > broker_.acct().cash) return;
+    try {
+        broker_.submitLimit(symbol, "BUY", shares, cap, "", "autobot (manual override)");
+        char buf[180];
+        std::snprintf(buf, sizeof(buf), "MANUAL OVERRIDE: BUY %d %s @ $%.2f (fixed, $%.2f alloted)",
+                     shares, symbol.c_str(), cap, ov->dollars);
+        note(buf);
+    } catch (const std::exception& e) {
+        note("MANUAL OVERRIDE BUY failed " + symbol + ": " + e.what());
+    }
+}
+
 void ClassicSwingBot::evaluate(const std::string& symbol, double live_price) {
     if (!enabled || live_price <= 0) return;
+
+    if (overrides_) {
+        auto ov = overrides_->get(symbol);
+        if (ov) {
+            handleManualOverride(symbol, live_price, broker_.position(symbol));
+            return;
+        }
+    }
+
     recordPrice(symbol, live_price);
     trackFills(symbol);
     if (needsResearch(symbol)) research(symbol);

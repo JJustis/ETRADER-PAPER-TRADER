@@ -7,6 +7,7 @@
 #include "strategies/StrategySignal.h"
 #include "core/DecisionManager.h"
 #include "risk/AccountRiskManager.h"
+#include "core/ManualOverride.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -53,6 +54,13 @@ public:
     // price_history_/sentiment/weekly-trend caches are left alone since
     // those are market-data observations, not broker-account state.
     void setBroker(BrokerInterface& broker);
+
+    // Optional shared override system (see ManualOverride.h) -- not
+    // wired up unless main.cpp calls this; nullptr means "behave
+    // exactly as before this feature existed." Account-wide, not
+    // owned by this bot, so switching the active strategy doesn't
+    // clear or bypass an override the user set.
+    void setManualOverride(ManualOverride& overrides) { overrides_ = &overrides; }
 
     bool enabled = false;
     double trade_dollars = 1000.0;
@@ -128,6 +136,8 @@ public:
 
 private:
     BrokerInterface* broker_;
+    ManualOverride* overrides_ = nullptr;
+    void handleManualOverride(const std::string& symbol, double live_price, Position pos);
     MarketData& market_;
     MarketCache& market_cache_;
     DecisionManager& decisions_;
