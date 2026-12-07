@@ -70,6 +70,18 @@ public:
     double panic_loss_pct = -5.0;     // sell immediately if unrealized % loss crosses this
     double panic_loss_dollars = -50.0; // sell immediately if unrealized $ loss crosses this
 
+    // Fast-drop panic: separate from the total-unrealized-loss check
+    // above, which only fires once the WHOLE position is deep enough
+    // underwater -- a position that was, say, +$10 ten seconds ago
+    // and is now flat wouldn't trip panic_loss_dollars at all (it's
+    // not a loss yet), even though it just gave back $10 in 20
+    // seconds, which is exactly the kind of fast reversal a panic
+    // check should catch. Fires if position VALUE has dropped by at
+    // least this many dollars within fast_drop_window_sec, regardless
+    // of whether unrealized P/L is currently positive or negative.
+    double fast_drop_dollars = 5.0;
+    double fast_drop_window_sec = 20.0;
+
     // Trend-reversal trailing stop: once the position has pulled
     // ahead by at least trend_reversal_arm_dollars, track the peak
     // price seen while holding and exit the instant live price
@@ -164,6 +176,15 @@ private:
     // is built around.
     double recentMomentumPct(const std::string& symbol, double lookback_sec = 90.0);
     bool recentRange120s(const std::string& symbol, double& low, double& high);
+
+    // True if this symbol's price has dropped by at least
+    // fast_drop_dollars (in per-share terms * current shares held) at
+    // some point within fast_drop_window_sec. Looks for the single
+    // worst drop from any earlier point in the window to the current
+    // price, not just window-start vs. now, so a spike-then-partial-
+    // recovery still counts as a fast drop even if the two endpoints
+    // alone wouldn't show it.
+    bool fastDropDetected(const std::string& symbol, double live_price, int shares, double& dropDollars);
 
     bool needsWeeklyRefresh(const std::string& symbol);
     void maybeRefreshWeeklyTrend(const std::string& symbol);

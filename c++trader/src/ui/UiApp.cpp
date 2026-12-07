@@ -462,6 +462,24 @@ void UiApp::drawBotPanel() {
     Theme::hint("Same circuit-breaker, but in dollars \xE2\x80\x94 sells "
                "immediately if unrealized loss crosses this amount, "
                "whichever of the two (percent or dollars) triggers first.");
+    ImGui::SameLine(0, 16);
+    labeledField("Fast drop $", "##fastdropdollars", &bot_.fast_drop_dollars, 70, "%.2f");
+    ImGui::SameLine(0, 4);
+    double fastDropWindow = bot_.fast_drop_window_sec;
+    ImGui::TextUnformatted("in");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(50);
+    if (ImGui::InputDouble("##fastdropwindow", &fastDropWindow, 0, 0, "%.0f")) {
+        bot_.fast_drop_window_sec = std::max(1.0, fastDropWindow);
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted("s");
+    Theme::hint("Fast-drop panic: sells immediately if the position's value "
+               "has fallen by this many dollars within this many seconds, "
+               "even if total unrealized P/L hasn't crossed into a loss at "
+               "all yet -- catches a sharp reversal the dollar/percent "
+               "panic checks above would miss since those only look at "
+               "where P/L stands right now, not how fast it got there.");
 
     ImGui::TextUnformatted("Aggressiveness");
     ImGui::SameLine();
@@ -483,21 +501,24 @@ void UiApp::drawBotPanel() {
 
     ImGui::TextWrapped(
         "Strategy: pure swing-range (last %.0fmin) trading \xE2\x80\x94 rests a BUY "
-        "below the 5-min average, pulled down further by blending the 120s low "
-        "with the 5-min low whenever the 5-min low is the deeper of the two "
-        "(skipped if still unreachable vs. the last 120s, or if price is "
-        "already climbing fast), and once filled, rests a SELL near the recent "
-        "swing high. A trailing stop exits the instant price retraces $%.2f or "
-        "%.1f%% off its peak while holding (once at least $%.2f ahead), so a "
-        "reversal doesn't give back the whole gain. Otherwise never exits at a "
-        "loss until %.0fs old (then exits at the best price seen while "
-        "holding), except a panic sell at %.1f%% / $%.2f loss which overrides "
-        "that at any age. Profit-locks at $%.2f. Gated by a 20-week trend check, "
-        "Yahoo headline sentiment, and account-wide risk limits (daily loss "
-        "kill switch, per-symbol exposure cap, trade rate limit). "
+        "at the actual 5-min low (relaxing to the 120s low after 300s unfilled), "
+        "skipped if unreachable vs. the last 120s or if price is already "
+        "climbing fast (90s lookback). Once filled, rests a SELL at the 5-min "
+        "high (the 120s high instead, once the position has been open 300s+). "
+        "A trailing stop exits the instant a still-profitable position retraces "
+        "$%.2f or %.1f%% off its peak (once at least $%.2f ahead), so a "
+        "reversal doesn't give back the whole gain -- never fires below "
+        "breakeven. A separate fast-drop panic sells immediately if value "
+        "falls $%.2f within %.0fs, regardless of total P/L. Otherwise never "
+        "exits at a loss until %.0fs old (then exits at the best price seen "
+        "while holding), except a panic sell at %.1f%% / $%.2f loss which "
+        "overrides that at any age. Profit-locks at $%.2f. Gated by a 20-week "
+        "trend check, Yahoo headline sentiment, and account-wide risk limits "
+        "(daily loss kill switch, per-symbol exposure cap, trade rate limit). "
         "GA: %s",
         bot_.swing_window_sec / 60.0,
         bot_.trend_reversal_dollars, bot_.trend_reversal_pct, bot_.trend_reversal_arm_dollars,
+        bot_.fast_drop_dollars, bot_.fast_drop_window_sec,
         bot_.min_loss_exit_age_sec,
         bot_.panic_loss_pct, bot_.panic_loss_dollars,
         bot_.profit_lock_dollars, bot_.tuner.summary().c_str());

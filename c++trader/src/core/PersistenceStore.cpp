@@ -130,6 +130,8 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
         {"trend_reversal_dollars", bot.trend_reversal_dollars},
         {"trend_reversal_pct", bot.trend_reversal_pct},
         {"trend_reversal_arm_dollars", bot.trend_reversal_arm_dollars},
+        {"fast_drop_dollars", bot.fast_drop_dollars},
+        {"fast_drop_window_sec", bot.fast_drop_window_sec},
     };
 
     json population = json::array();
@@ -193,6 +195,8 @@ bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot,
         bot.trend_reversal_dollars = bj.value("trend_reversal_dollars", bot.trend_reversal_dollars);
         bot.trend_reversal_pct = bj.value("trend_reversal_pct", bot.trend_reversal_pct);
         bot.trend_reversal_arm_dollars = bj.value("trend_reversal_arm_dollars", bot.trend_reversal_arm_dollars);
+        bot.fast_drop_dollars = bj.value("fast_drop_dollars", bot.fast_drop_dollars);
+        bot.fast_drop_window_sec = bj.value("fast_drop_window_sec", bot.fast_drop_window_sec);
     }
 
     if (j.contains("ga")) {

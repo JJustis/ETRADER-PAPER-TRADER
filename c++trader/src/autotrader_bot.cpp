@@ -249,6 +249,21 @@ bool AutoTraderBot::recentRange120s(const std::string& symbol, double& low, doub
     return true;
 }
 
+bool AutoTraderBot::fastDropDetected(const std::string& symbol, double live_price,
+                                     int shares, double& dropDollars) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = price_history_.find(symbol);
+    if (it == price_history_.end()) return false;
+    double cutoff = nowTs() - fast_drop_window_sec;
+    double worstPriceInWindow = live_price;
+    for (auto& [ts, p] : it->second) {
+        if (ts < cutoff) continue;
+        worstPriceInWindow = std::max(worstPriceInWindow, p);
+    }
+    dropDollars = (worstPriceInWindow - live_price) * shares;
+    return dropDollars >= fast_drop_dollars;
+}
+
 bool AutoTraderBot::needsWeeklyRefresh(const std::string& symbol) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = weekly_trend_ts_.find(symbol);
@@ -502,7 +517,31 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
 }
 
 void AutoTraderBot::sellHigh(const std::string& symbol, Position pos, double swing_high) {
-    double target = std::round(swing_high * (1.0 - swingBufferPct()) * 100.0) / 100.0;
+    // Sell target is the real high itself, not a discount off it --
+    // the buffer approach rested the order slightly below the actual
+    // high, which meant the price could "touch" the displayed swing
+    // high on the chart while the resting order (priced a hair lower)
+    // should have filled, yet reports of "the sell price is often met
+    // but doesn't fill" suggest something is still off even above
+    // that price; using the high verbatim removes one source of
+    // ambiguity between "what the UI shows as the target" and "what
+    // price Alpaca is actually matching against." Once a position has
+    // just crossed 300s old, switch to the shorter 120s high instead
+    // of the 5-min high -- a fresher, more reachable target for a
+    // trade that's been open a while, mirroring the buy side's 120s
+    // fallback after its own patience window.
+    double target = swing_high;
+    double tradeAge = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = open_trade_ts_.find(symbol);
+        if (it != open_trade_ts_.end()) tradeAge = nowTs() - it->second;
+    }
+    if (tradeAge >= min_loss_exit_age_sec) {
+        double low120, high120;
+        if (recentRange120s(symbol, low120, high120)) target = high120;
+    }
+    target = std::round(target * 100.0) / 100.0;
     if (target <= pos.avg_price) return; // profit-lock/300s-rule handle losses
 
     Order* existing = nullptr;
@@ -727,6 +766,26 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
             return;
         }
 
+        // Fast-drop panic: catches a position that just gave back a
+        // lot of value quickly, independent of whether total
+        // unrealized P/L is currently a loss at all -- the ordinary
+        // panic_loss_dollars/pct check below only fires once the
+        // WHOLE position is deep enough underwater, so a position
+        // that was comfortably positive a few seconds ago and has
+        // since dropped $5+ (but is still at breakeven or a small
+        // gain) wouldn't trip that check, even though it just
+        // underwent exactly the kind of sharp reversal a panic check
+        // exists to catch.
+        double dropDollars = 0.0;
+        if (fastDropDetected(symbol, live_price, pos.shares, dropDollars)) {
+            char buf[120];
+            std::snprintf(buf, sizeof(buf),
+                "fast drop panic \xE2\x80\x94 lost $%.2f in the last %.0fs",
+                dropDollars, fast_drop_window_sec);
+            sellAll(symbol, live_price, pos, buf);
+            return;
+        }
+
         // Trend-reversal trailing stop: only arms once the position
         // has actually pulled ahead by trend_reversal_arm_dollars (a
         // peak sitting right at avg_price, from a position that just
@@ -736,7 +795,19 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         if (peakGain >= trend_reversal_arm_dollars) {
             double retraceDollars = (peak - live_price) * pos.shares;
             double retracePct = (peak - live_price) / peak * 100.0;
-            if (retraceDollars >= trend_reversal_dollars || retracePct >= trend_reversal_pct) {
+            // Must still be above avg_price (a real gain, even if
+            // smaller than the peak) for this to be "protecting a
+            // profit that's giving itself back" rather than turning
+            // into a second, looser stop-loss that can undercut the
+            // "never sell at a loss" rule below and the panic-loss
+            // check above it. Without this, a position that briefly
+            // ticked a few cents above cost (enough to arm at the
+            // default $1 threshold) then dipped back toward or below
+            // avg_price would get sold here at a loss, before either
+            // of the two rules actually meant to govern losses ever
+            // got a chance to apply.
+            if (live_price > pos.avg_price &&
+                (retraceDollars >= trend_reversal_dollars || retracePct >= trend_reversal_pct)) {
                 char buf[160];
                 std::snprintf(buf, sizeof(buf),
                     "trend reversal \xE2\x80\x94 retraced $%.2f (%.2f%%) off peak $%.2f, "
