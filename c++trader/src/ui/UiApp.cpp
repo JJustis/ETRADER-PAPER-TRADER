@@ -519,23 +519,46 @@ void UiApp::drawDashboard() {
             // Invisible full-row Selectable underneath the symbol text
             // so right-clicking anywhere on the row (not just the
             // text) opens the sell-now context menu.
+            // Popup ID must be unique per row -- "row_ctx" alone was
+            // shared by every row in this loop (PushID only affects
+            // implicit-ID widgets like Selectable's own item ID, not
+            // the explicit string literal handed to OpenPopup/
+            // BeginPopup), so every row's right-click collided on the
+            // same popup state and the menu never reliably opened
+            // against the actual row clicked.
+            std::string popupId = "row_ctx_" + sym;
             ImGui::PushID(sym.c_str());
             ImGui::Selectable(sym.c_str(), false, ImGuiSelectableFlags_SpanAllColumns);
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                ImGui::OpenPopup("row_ctx");
+                ImGui::OpenPopup(popupId.c_str());
             }
-            if (ImGui::BeginPopup("row_ctx")) {
+            if (ImGui::BeginPopup(popupId.c_str())) {
                 ImGui::Text("%s - %d shares @ avg $%.2f", sym.c_str(), pos.shares, pos.avg_price);
                 ImGui::Separator();
                 if (ImGui::MenuItem("Sell now (market)")) {
-                    auto priceIt = last_prices_.find(sym);
-                    double px = priceIt != last_prices_.end() ? priceIt->second : pos.avg_price;
+                    // A true market order (AlpacaBroker::submitMarketSell)
+                    // for brokers that support it -- fills regardless
+                    // of whether a local price is even known, unlike
+                    // the old limit-at-99%-of-last-price approach
+                    // which silently did nothing useful if
+                    // last_prices_ had no entry (e.g. during a quote
+                    // outage). Falls back to BrokerInterface's
+                    // submitLimit() for brokers without a market-order
+                    // method (PaperBroker, BacktestBroker).
                     try {
                         broker_->cancelAutobotOrders(sym);
-                        broker_->submitLimit(sym, "SELL", pos.shares, px * 0.99, "", "manual sell now");
-                        bot_.log.push_front("MANUAL SELL " + std::to_string(pos.shares) +
-                                           " " + sym + " @ ~$" +
-                                           std::to_string(px * 0.99));
+                        auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
+                        if (alpaca) {
+                            alpaca->submitMarketSell(sym, pos.shares, "manual sell now");
+                            bot_.log.push_front("MANUAL SELL (market) " +
+                                               std::to_string(pos.shares) + " " + sym);
+                        } else {
+                            auto priceIt = last_prices_.find(sym);
+                            double px = priceIt != last_prices_.end() ? priceIt->second : pos.avg_price;
+                            broker_->submitLimit(sym, "SELL", pos.shares, px * 0.99, "", "manual sell now");
+                            bot_.log.push_front("MANUAL SELL " + std::to_string(pos.shares) +
+                                               " " + sym + " @ ~$" + std::to_string(px * 0.99));
+                        }
                         while (bot_.log.size() > 200) bot_.log.pop_back();
                     } catch (const std::exception& e) {
                         bot_.log.push_front("MANUAL SELL failed " + sym + ": " + e.what());

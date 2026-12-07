@@ -142,6 +142,36 @@ TEST(submit_limit_records_order_with_alpaca_id) {
     ASSERT_EQ(o.status, std::string("OPEN"));
 }
 
+TEST(submit_market_sell_places_order_with_no_limit_price) {
+    std::string capturedBody;
+    int call = 0;
+    auto b = makeBroker([&call, &capturedBody](const std::string&, const std::string&,
+                                               const std::string&, const std::string&,
+                                               const std::string& body) {
+        ++call;
+        if (call == 1) return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+        capturedBody = body;
+        return json({{"id", "market-order-1"}, {"status", "new"}}).dump();
+    });
+    b->loadAccount();
+    Order& o = b->submitMarketSell("AAPL", 10, "manual sell now");
+    ASSERT_NEAR(o.limit_price, 0.0, 0.001);
+    waitForAsync();
+    ASSERT_EQ(o.id, std::string("market-order-1"));
+    ASSERT_EQ(o.status, std::string("OPEN"));
+    json sentBody = json::parse(capturedBody);
+    ASSERT_EQ(sentBody.value("type", ""), std::string("market"));
+    ASSERT_FALSE(sentBody.contains("limit_price"));
+}
+
+TEST(submit_market_sell_throws_when_account_not_loaded) {
+    auto b = makeBroker([](const std::string&, const std::string&,
+                           const std::string&, const std::string&, const std::string&) {
+        return std::string("{}");
+    });
+    ASSERT_THROWS(b->submitMarketSell("AAPL", 10));
+}
+
 TEST(submit_bracket_places_parent_then_reports_unsupported) {
     int call = 0;
     auto b = makeBroker([&call](const std::string&, const std::string&,
