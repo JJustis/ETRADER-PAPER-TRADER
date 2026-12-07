@@ -271,22 +271,35 @@ bool AutoTraderBot::recentRange120s(const std::string& symbol, double& low, doub
 void AutoTraderBot::maybeInstantBuyOnDip(const std::string& symbol, double live_price) {
     Order* existing = nullptr;
     if (!standingAutobotOrder(symbol, "BUY", existing)) return; // scoped to symbols with an open buy order only
+
+    // Already converted -- standingAutobotOrder() matches ANY open
+    // autobot BUY order, including the very order this function
+    // places, so without this check it kept re-matching its own
+    // replacement every tick and cancel-replacing it again (and again,
+    // forever), producing a stream of duplicate "trades" at
+    // effectively the same price instead of a single one-time
+    // conversion. A real order placed by this function stays tagged
+    // this way permanently (nothing re-tags it to "lowball" later),
+    // so once converted it's simply left alone for good.
+    if (existing->note.find("instant buy on dip") != std::string::npos) return;
+
     if (live_price > existing->limit_price) return; // dip hasn't actually reached the standing order's limit yet
 
     double low30, high30;
     double fillPrice = existing->limit_price; // fallback if 30s history isn't available yet
     if (recentRangeWindow(symbol, 30.0, low30, high30)) fillPrice = low30;
     fillPrice = std::round(fillPrice * 100.0) / 100.0;
+    int shares = existing->shares;
 
     try {
         broker_->cancel(existing->id);
-        broker_->submitLimit(symbol, "BUY", existing->shares, fillPrice, "",
+        broker_->submitLimit(symbol, "BUY", shares, fillPrice, "",
                             "autobot (instant buy on dip)");
         markTraded(symbol);
         char buf[200];
         std::snprintf(buf, sizeof(buf),
             "INSTANT BUY %d %s @ $%.2f (lowest in last 30s, live $%.2f reached limit $%.2f)",
-            existing->shares, symbol.c_str(), fillPrice, live_price, existing->limit_price);
+            shares, symbol.c_str(), fillPrice, live_price, existing->limit_price);
         note(buf);
     } catch (const std::exception& e) {
         note("INSTANT BUY failed " + symbol + ": " + e.what());
