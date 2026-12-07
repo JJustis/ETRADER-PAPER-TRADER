@@ -13,6 +13,11 @@
 #include "ui/UiApp.h"
 #include "ui/Theme.h"
 #include "core/PersistenceStore.h"
+#include "core/AlpacaCredentials.h"
+#include "risk/AccountRiskManager.h"
+#include "brokers/AlpacaBroker.h"
+#include <memory>
+#include <vector>
 
 static void glfwErrorCallback(int error, const char* description) {
     std::fprintf(stderr, "GLFW error %d: %s\n", error, description);
@@ -46,9 +51,57 @@ int main() {
     PaperBroker broker(10000.0);
     MarketData market;
     MarketCache marketCache(90.0); // 90s max anchor age before data is stale
-    DecisionManager decisions(50.0); // min confidence floor to act on a signal
-    AutoTraderBot bot(broker, market, marketCache, decisions);
+    // Floor lowered from 50 to 25: with this strategy's realistic move
+    // sizes (~0.1-0.4%), 25 is "acceptable" and the practical ceiling
+    // most signals reach is ~35 (see StrategySignal::confidenceFromInputs'
+    // distance multiplier) — confidence still computes on the
+    // original 0-100 scale internally, this just changes where the
+    // action threshold sits on that scale.
+    DecisionManager decisions(25.0);
+    AccountRiskManager risk;
+    AutoTraderBot bot(broker, market, marketCache, decisions, risk);
     UiApp app(broker, market, bot, marketCache, decisions);
+    app.registerBroker("Paper (local)", broker);
+
+    // Alpaca brokers are only registered as selectable if credentials
+    // are actually configured (~/.cpptrader_alpaca.json) -- no
+    // credentials means no point offering an option that would just
+    // fail on first use. Both paper and live Alpaca brokers use the
+    // SAME key/secret (Alpaca's own paper/live split is which account
+    // the keys belong to, set when you create them on Alpaca's
+    // dashboard -- unlike E*TRADE, there's no separate sandbox-vs-
+    // production credential pair at the API level here).
+    AlpacaCredentials alpacaCreds = AlpacaCredentials::load();
+    std::unique_ptr<AlpacaBroker> alpacaPaper, alpacaLive;
+    if (alpacaCreds.hasCredentials()) {
+        AlpacaConfig paperCfg;
+        paperCfg.api_key = alpacaCreds.api_key;
+        paperCfg.api_secret = alpacaCreds.api_secret;
+        paperCfg.paper = true;
+        alpacaPaper = std::make_unique<AlpacaBroker>(paperCfg, 0.0);
+        try {
+            alpacaPaper->loadAccount();
+            app.registerBroker("Alpaca Paper", *alpacaPaper, /*is_remote=*/true);
+            // Default to Alpaca Paper when credentials are configured
+            // -- UiApp/AutoTraderBot are constructed bound to the
+            // local PaperBroker above, so registering Alpaca doesn't
+            // by itself make it active; this explicit setBroker() is
+            // what actually switches the live pointer.
+            app.setBroker(*alpacaPaper);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Alpaca paper account load failed: %s\n", e.what());
+        }
+
+        AlpacaConfig liveCfg = paperCfg;
+        liveCfg.paper = false;
+        alpacaLive = std::make_unique<AlpacaBroker>(liveCfg, 0.0);
+        try {
+            alpacaLive->loadAccount();
+            app.registerBroker("Alpaca LIVE (real money)", *alpacaLive, /*is_remote=*/true);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Alpaca live account load failed: %s\n", e.what());
+        }
+    }
 
     PersistenceStore store;
     bool restored = false;
@@ -85,7 +138,23 @@ int main() {
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - lastFrame).count();
         lastFrame = now;
+
+        // Lightweight perf guard: logs if a tick() call ever blocks
+        // long enough to feel like a freeze (helped catch a
+        // synchronous Alpaca network call that bypassed the
+        // remote-broker async path -- see UiApp::tick()'s
+        // activeBrokerIsRemote() guards). Cheap enough (one
+        // steady_clock read per frame) to leave in permanently rather
+        // than strip out once "fixed" -- a regression here is exactly
+        // the kind of thing that's otherwise invisible until a user
+        // reports the UI feels slow.
+        auto tickStart = std::chrono::steady_clock::now();
         app.tick(dt);
+        double tickMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tickStart).count();
+        if (tickMs > 500.0) {
+            std::fprintf(stderr, "[PERF] tick() took %.0fms (main thread was blocked)\n", tickMs);
+        }
 
         saveAccum += dt;
         if (saveAccum >= 30.0) {

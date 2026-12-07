@@ -38,7 +38,10 @@ add_executable(cpptrader
     src/ui/UiApp.cpp
     src/brokers/OAuth1.cpp
     src/brokers/EtradeBroker.cpp
+    src/brokers/AlpacaBroker.cpp
     src/core/PersistenceStore.cpp
+    src/core/AlpacaCredentials.cpp
+    src/risk/AccountRiskManager.cpp
 )
 target_include_directories(cpptrader PRIVATE src)
 target_link_libraries(cpptrader PRIVATE
@@ -67,14 +70,18 @@ add_executable(cpptrader_tests
     tests/test_period_split.cpp
     tests/test_oauth1.cpp
     tests/test_persistence_store.cpp
+    tests/test_account_risk_manager.cpp
+    tests/test_alpaca_broker.cpp
     src/market/MarketData.cpp
     src/brokers/PaperBroker.cpp
     src/brokers/BacktestBroker.cpp
     src/brokers/OAuth1.cpp
     src/brokers/EtradeBroker.cpp
     tests/test_etrade_broker.cpp
+    src/brokers/AlpacaBroker.cpp
     src/strategies/GeneticTuner.cpp
     src/core/PersistenceStore.cpp
+    src/risk/AccountRiskManager.cpp
     src/autotrader_bot.cpp
 )
 target_include_directories(cpptrader_tests PRIVATE src)

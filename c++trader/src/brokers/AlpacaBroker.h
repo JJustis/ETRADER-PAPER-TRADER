@@ -1,0 +1,150 @@
+#pragma once
+#include "BrokerInterface.h"
+#include <string>
+#include <vector>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+// Alpaca Trading API adapter. Much simpler auth than E*TRADE
+// (EtradeBroker.h) — two static headers (APCA-API-KEY-ID /
+// APCA-API-SECRET-KEY), no OAuth dance, no request/access token
+// exchange. Works against either paper-api.alpaca.markets (paper,
+// fake money, same API shape) or api.alpaca.markets (live, real
+// money) depending on AlpacaConfig::paper — the base URL is the ONLY
+// thing that differs between paper and live for this API, unlike
+// E*TRADE's hard sandbox/production split.
+//
+// Like EtradeBroker, this does NOT run a local matching loop — Alpaca
+// decides fills. submitLimit()/cancel() place/cancel real orders;
+// process() polls Alpaca's order-list endpoint and updates the local
+// Account/Position mirror to reflect whatever Alpaca reports. The
+// `price` argument to process() is accepted only for BrokerInterface
+// signature parity and is otherwise unused.
+//
+// submitLimit()/cancel() are asynchronous internally: the network
+// call is dispatched to a detached background thread so callers
+// (AutoTraderBot, UiApp) never block the calling thread on an Alpaca
+// round-trip. submitLimit() returns immediately with a placeholder
+// Order (status "SUBMITTING") inserted synchronously (fast, no
+// network) — once the background request completes, the SAME Order
+// object is updated in place (its real Alpaca id, and status OPEN or
+// REJECTED) under mu_, rather than via a vector insert/erase that
+// could invalidate references other threads might be holding.
+// Callers that need the final id/status should re-look the order up
+// by matching symbol+side+note shortly after, same as how
+// AutoTraderBot already re-finds "the standing autobot order" each
+// tick rather than holding onto the Order& submitLimit() returned.
+struct AlpacaConfig {
+    std::string api_key;
+    std::string api_secret;
+    bool paper = true; // true -> paper-api.alpaca.markets, false -> api.alpaca.markets (real money)
+};
+
+class AlpacaBroker : public BrokerInterface {
+public:
+    explicit AlpacaBroker(AlpacaConfig config, double mirror_starting_cash = 10000.0);
+
+    // Pulls the account's real cash/equity and seeds the local mirror
+    // — call once after construction before any trading call.
+    void loadAccount();
+    bool isReady() const { return account_loaded_; }
+
+    // --- BrokerInterface --------------------------------------------
+    Account& addAccount(const std::string& name, double cash) override;
+    void setCurrent(const std::string& name) override;
+    Account& acct() override;
+    const Account& acct() const override;
+    const std::string& current() const override { return current_; }
+    std::map<std::string, Account>& accounts() override { return accounts_; }
+
+    Position& position(const std::string& symbol) override;
+
+    Order& submitLimit(const std::string& symbol, const std::string& side,
+                      int shares, double limit_price,
+                      const std::string& parent_id = "",
+                      const std::string& note = "",
+                      bool allow_short = false) override;
+
+    std::pair<Order*, Order*> submitBracket(const std::string& symbol,
+                                            int shares, double buy_cap,
+                                            double sell_target) override;
+
+    bool cancel(const std::string& order_id) override;
+    int cancelAll() override;
+    int cancelAutobotOrders(const std::string& symbol) override;
+
+    // Polls Alpaca's order-list endpoint for `symbol` and updates the
+    // local mirror; `price` is unused (kept for interface parity).
+    // Convenience wrapper around fetchOrdersJson()+applyOrderUpdates()
+    // below for callers that don't need to split network from
+    // mutation across threads (tests, BacktestEngine-style synchronous
+    // use).
+    bool process(const std::string& symbol, double price) override;
+
+    // Network-only half of process() -- makes the HTTP GET and
+    // returns the raw response body (or "" on failure), with no
+    // mutation of this object's state. Safe to call from a background
+    // thread.
+    std::string fetchOrdersJson(const std::string& symbol);
+
+    // Mutation-only half of process() -- parses a response body
+    // already fetched via fetchOrdersJson() and applies any status
+    // changes to the local Account/Position/orders mirror. Must be
+    // called on whichever thread owns this AlpacaBroker instance's
+    // state (the main/UI thread in UiApp's usage).
+    bool applyOrderUpdates(const std::string& symbol, const std::string& ordersJsonBody);
+
+    int panicClose(const std::map<std::string, double>& prices,
+                   bool cancel_first = true) override;
+
+    double marketValue(const std::map<std::string, double>& prices) const override;
+    double equity(const std::map<std::string, double>& prices) const override;
+    double unrealized(const std::string& symbol, double price) const override;
+    double totalUnrealized(const std::map<std::string, double>& prices) const override;
+
+    std::vector<Order*> fills() override;
+    std::vector<Order*> openOrders() override;
+
+    // Diagnostics/UI helper, not part of BrokerInterface — fetches a
+    // live quote for connectivity confirmation, same role as
+    // EtradeBroker::fetchSandboxQuote.
+    double fetchQuote(const std::string& symbol);
+
+    bool isPaper() const { return config_.paper; }
+
+    // Swappable for tests — defaults to a real libcurl HTTP call.
+    // Returns the response body; throws std::runtime_error on a
+    // non-2xx HTTP status or transport failure.
+    std::function<std::string(const std::string& method, const std::string& url,
+                              const std::string& api_key, const std::string& api_secret,
+                              const std::string& body)>
+        http_request;
+
+private:
+    AlpacaConfig config_;
+    std::string trading_base_url_;  // paper-api.alpaca.markets/v2 or api.alpaca.markets/v2
+    std::string data_base_url_;     // market-data endpoint is the same host for both paper/live
+    bool account_loaded_ = false;
+
+    std::map<std::string, Account> accounts_;
+    std::string current_;
+
+    // Guards accounts_/current_ against concurrent access: the main
+    // thread calls acct()/position()/etc. for display and new order
+    // placement, while background threads (spawned by submitLimit(),
+    // cancel()) write back real order ids/statuses once Alpaca
+    // responds. Every public method takes this lock.
+    mutable std::mutex mu_;
+
+    std::string authedRequest(const std::string& method, const std::string& url,
+                              const std::string& body = "");
+
+    // Fire-and-forget: POSTs the order and, on success, updates the
+    // existing placeholder Order (matched by its temporary id) in
+    // place with the real Alpaca id and OPEN status; on failure marks
+    // it REJECTED. Runs entirely on a detached background thread.
+    void placeOrderInBackground(std::string placeholderId, std::string symbol,
+                                std::string side, int shares, double limit_price);
+    void cancelInBackground(std::string order_id);
+};

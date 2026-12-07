@@ -18,7 +18,7 @@ TEST(load_on_missing_file_returns_false_without_throwing) {
     MarketData market;
     MarketCache cache;
     DecisionManager decisions(50.0);
-    AutoTraderBot bot(broker, market, cache, decisions);
+    AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
     bool loaded = store.load(broker, bot);
     ASSERT_FALSE(loaded);
 }
@@ -31,7 +31,7 @@ TEST(save_then_load_round_trips_account_cash_and_positions) {
         MarketData market;
         MarketCache cache;
         DecisionManager decisions(50.0);
-        AutoTraderBot bot(broker, market, cache, decisions);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
 
         broker.submitLimit("AAPL", "BUY", 10, 100.0);
         broker.process("AAPL", 100.0);
@@ -43,7 +43,7 @@ TEST(save_then_load_round_trips_account_cash_and_positions) {
         MarketData market;
         MarketCache cache;
         DecisionManager decisions(50.0);
-        AutoTraderBot bot(broker, market, cache, decisions);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
 
         bool loaded = store.load(broker, bot);
         ASSERT_TRUE(loaded);
@@ -61,7 +61,7 @@ TEST(save_then_load_round_trips_bot_settings) {
         MarketData market;
         MarketCache cache;
         DecisionManager decisions(50.0);
-        AutoTraderBot bot(broker, market, cache, decisions);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
         bot.trade_dollars = 2500.0;
         bot.panic_loss_pct = -12.5;
         bot.max_positions = 7;
@@ -73,7 +73,7 @@ TEST(save_then_load_round_trips_bot_settings) {
         MarketData market;
         MarketCache cache;
         DecisionManager decisions(50.0);
-        AutoTraderBot bot(broker, market, cache, decisions);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
         store.load(broker, bot);
         ASSERT_NEAR(bot.trade_dollars, 2500.0, 0.001);
         ASSERT_NEAR(bot.panic_loss_pct, -12.5, 0.001);
@@ -90,14 +90,14 @@ TEST(save_then_load_round_trips_ga_generation_count) {
         MarketData market;
         MarketCache cache;
         DecisionManager decisions(50.0);
-        AutoTraderBot bot(broker, market, cache, decisions);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
         for (int i = 0; i < 30; ++i) bot.tuner.recordTrade(i % 2 == 0 ? 5.0 : -2.0);
         int gen = bot.tuner.generation();
         ASSERT_TRUE(gen > 0); // sanity: evolution actually ran in this test
         store.save(broker, bot);
 
         PaperBroker broker2(10000.0);
-        AutoTraderBot bot2(broker2, market, cache, decisions);
+        AccountRiskManager risk2; AutoTraderBot bot2(broker2, market, cache, decisions, risk2);
         store.load(broker2, bot2);
         ASSERT_EQ(bot2.tuner.generation(), gen);
     }
@@ -115,7 +115,7 @@ TEST(malformed_save_file_throws_instead_of_silently_corrupting_state) {
     MarketData market;
     MarketCache cache;
     DecisionManager decisions(50.0);
-    AutoTraderBot bot(broker, market, cache, decisions);
+    AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
     ASSERT_THROWS(store.load(broker, bot));
     std::remove(path.c_str());
 }

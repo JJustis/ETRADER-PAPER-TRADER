@@ -41,9 +41,26 @@ int scoreTitle(const std::string& titleLower) {
 } // namespace
 
 AutoTraderBot::AutoTraderBot(BrokerInterface& broker, MarketData& market,
-                            MarketCache& market_cache, DecisionManager& decisions)
-    : broker_(broker), market_(market), market_cache_(market_cache),
-      decisions_(decisions) {}
+                            MarketCache& market_cache, DecisionManager& decisions,
+                            AccountRiskManager& risk)
+    : broker_(&broker), market_(market), market_cache_(market_cache),
+      decisions_(decisions), risk_(risk) {}
+
+void AutoTraderBot::setBroker(BrokerInterface& broker) {
+    std::lock_guard<std::mutex> lk(mu_);
+    broker_ = &broker;
+    // Cooldowns and open-trade tracking reference order IDs/timestamps
+    // from the OLD broker's account -- meaningless (and potentially
+    // misleading, e.g. a stale cooldown blocking a symbol that has no
+    // actual position on the new broker) once the active broker
+    // changes. price_history_/sentiment_score_/weekly_trend_ are left
+    // alone: those are market-data observations, not broker-account
+    // state, and still apply regardless of which broker executes
+    // trades.
+    last_trade_ts_.clear();
+    open_trade_ts_.clear();
+    open_trade_peak_.clear();
+}
 
 void AutoTraderBot::note(const std::string& msg) {
     std::string stamped = hhmmss() + "  " + msg;
@@ -69,7 +86,7 @@ void AutoTraderBot::markTraded(const std::string& symbol) {
 
 int AutoTraderBot::openPositionCount() {
     int n = 0;
-    for (auto& [sym, pos] : broker_.acct().positions) if (pos.shares > 0) ++n;
+    for (auto& [sym, pos] : broker_->acct().positions) if (pos.shares > 0) ++n;
     return n;
 }
 
@@ -311,7 +328,7 @@ void AutoTraderBot::maybeLogStatus(const std::string& symbol, const std::string&
 
 bool AutoTraderBot::standingAutobotOrder(const std::string& symbol,
                                          const std::string& side, Order*& out) {
-    for (auto& o : broker_.acct().orders) {
+    for (auto& o : broker_->acct().orders) {
         if (o.symbol == symbol && o.side == side && o.status == "OPEN" &&
             o.note.rfind("autobot", 0) == 0) {
             out = &o;
@@ -322,7 +339,7 @@ bool AutoTraderBot::standingAutobotOrder(const std::string& symbol,
 }
 
 void AutoTraderBot::trackFills(const std::string& symbol) {
-    Position pos = broker_.position(symbol);
+    Position pos = broker_->position(symbol);
     bool wasOpen;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -340,7 +357,7 @@ void AutoTraderBot::trackFills(const std::string& symbol) {
             open_trade_peak_.erase(symbol);
         }
         Order* lastSell = nullptr;
-        for (auto& o : broker_.acct().orders) {
+        for (auto& o : broker_->acct().orders) {
             if (o.symbol == symbol && o.side == "SELL" && o.status == "FILLED" &&
                 o.note.rfind("autobot", 0) == 0) {
                 lastSell = &o; // orders vector is append-only -> last match is latest
@@ -348,28 +365,41 @@ void AutoTraderBot::trackFills(const std::string& symbol) {
         }
         if (lastSell) {
             tuner.recordTrade(lastSell->pnl);
+            risk_.recordRealizedPnl(lastSell->pnl);
             char buf[16];
             std::snprintf(buf, sizeof(buf), "%+.2f", lastSell->pnl);
             note(std::string("GA: credited ") + buf + " to genome (" +
                  tuner.summary() + ")");
+            if (risk_.killSwitchActive()) {
+                char kbuf[160];
+                std::snprintf(kbuf, sizeof(kbuf),
+                    "RISK: daily loss limit crossed (today's P/L $%.2f) \xE2\x80\x94 "
+                    "no new entries until reset", risk_.todayRealizedPnl());
+                note(kbuf);
+            }
         }
     }
 }
 
 void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
-                           double swing_avg, int sentiment) {
+                           double swing_avg, int sentiment, double swing_low_5min) {
     double cap = swing_avg * (1.0 - swingBufferPct());
     cap = std::round(cap * 100.0) / 100.0;
 
     double low120, high120;
+    bool have120 = recentRange120s(symbol, low120, high120);
+
     // cap is derived from the 5-min average, low120 from the 120s
     // minimum — different statistics, so cap can land a few cents
     // below low120 purely from averaging lag even when the price is
     // genuinely reachable. A small tolerance (0.1%) absorbs that
     // without losing the "don't rest an order nowhere near reality"
-    // guard against a truly unreachable target.
-    if (recentRange120s(symbol, low120, high120) &&
-        cap < low120 * (1.0 - 0.001)) {
+    // guard against a truly unreachable target. This check runs
+    // against the swing-average cap BEFORE the blend below, since the
+    // blend is a deliberate further discount, not an averaging-lag
+    // accident — checking it post-blend would make the guard reject
+    // the exact thing the blend exists to do.
+    if (have120 && cap < low120 * (1.0 - 0.001)) {
         char buf[200];
         std::snprintf(buf, sizeof(buf),
             "skipping buy: computed cap $%.2f is well below the last 120s "
@@ -378,19 +408,37 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
         return;
     }
 
+    // Blended lowball target: if the 5-minute window found a lower
+    // low than the 120s window (a dip that happened a while ago but
+    // hasn't repeated in the last 120s), average the two lows
+    // together to pull the buy target down further than the 120s
+    // window alone would justify — "grade the trade" against the
+    // deeper recent history instead of only the last two minutes.
+    // Only engages when the 5min low is genuinely lower; otherwise the
+    // 120s low alone is already the tighter, more current read. Not
+    // run through the reachability guard above (see its comment) —
+    // bounded instead by never discounting below the 5min low itself,
+    // so the blended target can never be more aggressive than the
+    // actual lowest real print seen in the last 5 minutes.
+    if (have120 && swing_low_5min > 0 && swing_low_5min < low120) {
+        double blended = (low120 + swing_low_5min) / 2.0;
+        double flooredBlend = std::max(blended, swing_low_5min);
+        cap = std::min(cap, std::round(flooredBlend * 100.0) / 100.0);
+    }
+
     int shares = static_cast<int>(trade_dollars / cap);
     if (shares <= 0) return;
     double cost = shares * cap;
 
     double committed = 0;
-    for (auto& o : broker_.acct().orders) {
+    for (auto& o : broker_->acct().orders) {
         if (o.status == "OPEN" && o.side == "BUY") committed += o.limit_price * o.shares;
     }
-    if (!RiskManager::hasSufficientCash(cost, committed, broker_.acct().cash)) {
+    if (!RiskManager::hasSufficientCash(cost, committed, broker_->acct().cash)) {
         char buf[220];
         std::snprintf(buf, sizeof(buf),
             "skipping buy: would need $%.2f ($%.2f already reserved), have $%.2f",
-            cost, committed, broker_.acct().cash);
+            cost, committed, broker_->acct().cash);
         maybeLogStatus(symbol, buf);
         return;
     }
@@ -464,17 +512,51 @@ void AutoTraderBot::consumeDecision(const std::string& symbol) {
     const char* noteTag = decision.action == SignalAction::Buy
         ? "autobot (lowball)" : "autobot (highball)";
 
+    // Phase 8 account-wide risk gates. Exits (SELL) still go through
+    // the kill switch and rate limiter -- a halted account shouldn't
+    // place NEW entries, but a position already open should still be
+    // closeable -- except the kill switch itself, which the roadmap's
+    // "kill switch" framing implies should stop ALL new order
+    // placement, buy or sell, until manually reset; getting stuck
+    // holding a position is still safer than a runaway order loop
+    // during whatever triggered the daily loss limit.
+    if (risk_.killSwitchActive()) {
+        maybeLogStatus(symbol, "RISK: kill switch active, no orders placed");
+        return;
+    }
+    if (decision.action == SignalAction::Buy) {
+        double existingValue = 0;
+        {
+            Position pos = broker_->position(symbol);
+            existingValue = pos.shares * pos.avg_price;
+        }
+        double cost = decision.shares * decision.target_price;
+        double equity = broker_->equity(std::map<std::string, double>{{symbol, decision.target_price}});
+        if (risk_.exceedsSymbolExposure(existingValue, cost, equity)) {
+            maybeLogStatus(symbol, "RISK: would exceed max per-symbol exposure, skipping buy");
+            return;
+        }
+    }
+    if (risk_.isDuplicateOrder(symbol, side, decision.target_price)) {
+        return; // identical order already placed moments ago -- no log spam
+    }
+    if (!risk_.allowTrade()) {
+        maybeLogStatus(symbol, "RISK: trade rate limit reached, skipping this order");
+        return;
+    }
+
     Order* existing = nullptr;
     if (standingAutobotOrder(symbol, side, existing)) {
         double drift = std::abs(decision.target_price - existing->limit_price) /
                       existing->limit_price;
         if (drift < 0.005) return; // close enough, don't re-place
-        broker_.cancel(existing->id);
+        broker_->cancel(existing->id);
     }
 
     try {
-        broker_.submitLimit(symbol, side, decision.shares, decision.target_price,
+        broker_->submitLimit(symbol, side, decision.shares, decision.target_price,
                            "", noteTag);
+        risk_.recordOrderPlacement(symbol, side, decision.target_price);
         markTraded(symbol);
         char buf[256];
         std::snprintf(buf, sizeof(buf),
@@ -489,9 +571,9 @@ void AutoTraderBot::consumeDecision(const std::string& symbol) {
 
 void AutoTraderBot::sellAll(const std::string& symbol, double price, Position pos,
                             const std::string& reason) {
-    broker_.cancelAutobotOrders(symbol);
+    broker_->cancelAutobotOrders(symbol);
     try {
-        broker_.submitLimit(symbol, "SELL", pos.shares, price, "",
+        broker_->submitLimit(symbol, "SELL", pos.shares, price, "",
                            "autobot (" + reason + ")");
         markTraded(symbol);
         char buf[160];
@@ -558,13 +640,12 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (needsResearch(symbol)) research(symbol);
     if (onCooldown(symbol)) return;
 
-    Position pos = broker_.position(symbol);
+    Position pos = broker_->position(symbol);
     int sentiment;
     { std::lock_guard<std::mutex> lk(mu_); sentiment = sentiment_score_[symbol]; }
 
     double swingHigh = 0, swingLow = 0, swingAvg = 0;
-    double lowIgnored, highIgnored;
-    bool haveHigh = swingRange(symbol, lowIgnored, swingHigh);
+    bool haveHigh = swingRange(symbol, swingLow, swingHigh);
     bool haveAvg = swingAverage(symbol, swingAvg);
 
     if (pos.shares > 0) {
@@ -584,6 +665,25 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
             char buf[32]; std::snprintf(buf, sizeof(buf), "profit lock +$%.2f", unrealized);
             sellAll(symbol, live_price, pos, buf);
             return;
+        }
+
+        // Trend-reversal trailing stop: only arms once the position
+        // has actually pulled ahead by trend_reversal_arm_dollars (a
+        // peak sitting right at avg_price, from a position that just
+        // opened, shouldn't trigger a "reversal" exit on ordinary
+        // noise before any real gain existed to give back).
+        double peakGain = (peak - pos.avg_price) * pos.shares;
+        if (peakGain >= trend_reversal_arm_dollars) {
+            double retraceDollars = (peak - live_price) * pos.shares;
+            double retracePct = (peak - live_price) / peak * 100.0;
+            if (retraceDollars >= trend_reversal_dollars || retracePct >= trend_reversal_pct) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                    "trend reversal \xE2\x80\x94 retraced $%.2f (%.2f%%) off peak $%.2f, "
+                    "exiting before the gain round-trips", retraceDollars, retracePct, peak);
+                sellAll(symbol, live_price, pos, buf);
+                return;
+            }
         }
         double pct = (live_price - pos.avg_price) / pos.avg_price * 100.0;
 
@@ -627,11 +727,11 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
                     double drift = std::abs(target - existing->limit_price) /
                                   existing->limit_price;
                     needsNew = drift >= 0.005;
-                    if (needsNew) broker_.cancel(existing->id);
+                    if (needsNew) broker_->cancel(existing->id);
                 }
                 if (needsNew) {
                     try {
-                        broker_.submitLimit(symbol, "SELL", pos.shares, target,
+                        broker_->submitLimit(symbol, "SELL", pos.shares, target,
                                            "", "autobot (300s stale, peak exit)");
                         markTraded(symbol);
                     } catch (const std::exception& e) {
@@ -675,7 +775,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!dataStale && sentiment >= minSentiment &&
         RiskManager::hasPositionCapacity(openPositionCount(), max_positions) &&
         haveAvg && momentumOk && weeklyOk) {
-        buyLow(symbol, live_price, swingAvg, sentiment);
+        buyLow(symbol, live_price, swingAvg, sentiment, haveHigh ? swingLow : 0.0);
         consumeDecision(symbol);
     } else {
         std::ostringstream reasons;

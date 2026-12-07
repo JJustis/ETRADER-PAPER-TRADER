@@ -1,6 +1,7 @@
 #include "UiApp.h"
 #include "imgui.h"
 #include "Theme.h"
+#include "brokers/AlpacaBroker.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -50,12 +51,98 @@ double LiveTicker::tick() {
 
 UiApp::UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot,
             MarketCache& market_cache, DecisionManager& decisions)
-    : broker_(broker), market_(market), bot_(bot), market_cache_(market_cache),
+    : broker_(&broker), market_(market), bot_(bot), market_cache_(market_cache),
       decisions_(decisions) {
     bot_.open_symbol_cb = [this](const std::string& sym, bool select) {
         postToMainThread([this, sym, select]() { openSymbol(sym, select); });
     };
     bot_.open_symbols_cb = [this]() { return openSymbols(); };
+}
+
+void UiApp::setBroker(BrokerInterface& broker) {
+    broker_ = &broker;
+    bot_.setBroker(broker);
+    // Keep the dropdown's displayed selection in sync -- callers like
+    // main.cpp's "default to Alpaca Paper if configured" call this
+    // directly rather than going through the dropdown's Selectable
+    // click handler, so active_broker_idx_ needs updating here too or
+    // the label would show "Paper (local)" while broker_ actually
+    // points at Alpaca.
+    for (int i = 0; i < static_cast<int>(registered_brokers_.size()); ++i) {
+        if (registered_brokers_[i].broker == &broker) {
+            active_broker_idx_ = i;
+            break;
+        }
+    }
+}
+
+void UiApp::registerBroker(const std::string& label, BrokerInterface& broker, bool is_remote) {
+    registered_brokers_.push_back({label, &broker, is_remote});
+    if (active_broker_idx_ < 0) {
+        active_broker_idx_ = static_cast<int>(registered_brokers_.size()) - 1;
+    }
+}
+
+void UiApp::pollRemoteBrokerInBackground() {
+    // Alpaca-specific for now (the only remote broker that's actually
+    // wired up and selectable) -- dynamic_cast rather than adding a
+    // "fetch/apply" split to BrokerInterface itself, since that split
+    // is an implementation detail of brokers whose process() happens
+    // to make a network call, not something every BrokerInterface
+    // implementation needs to expose.
+    auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
+    if (!alpaca) return;
+
+    std::vector<std::string> syms;
+    for (auto& [sym, s] : symbols_) syms.push_back(sym);
+    if (syms.empty()) return;
+
+    broker_poll_in_flight_ = true;
+    std::thread([this, alpaca, syms]() {
+        for (auto& sym : syms) {
+            std::string body = alpaca->fetchOrdersJson(sym);
+            postToMainThread([this, alpaca, sym, body]() {
+                if (!body.empty()) alpaca->applyOrderUpdates(sym, body);
+            });
+        }
+        postToMainThread([this]() { broker_poll_in_flight_ = false; });
+    }).detach();
+}
+
+bool UiApp::activeBrokerIsRemote() const {
+    if (active_broker_idx_ < 0 || active_broker_idx_ >= static_cast<int>(registered_brokers_.size())) {
+        return false;
+    }
+    return registered_brokers_[active_broker_idx_].is_remote;
+}
+
+void UiApp::drawBrokerSelector() {
+    if (registered_brokers_.empty()) return;
+
+    const std::string& activeLabel = registered_brokers_[active_broker_idx_].label;
+    ImGui::TextDisabled("Broker:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(180);
+    if (ImGui::BeginCombo("##broker_select", activeLabel.c_str())) {
+        for (int i = 0; i < static_cast<int>(registered_brokers_.size()); ++i) {
+            bool selected = (i == active_broker_idx_);
+            if (ImGui::Selectable(registered_brokers_[i].label.c_str(), selected)) {
+                if (i != active_broker_idx_) {
+                    active_broker_idx_ = i;
+                    setBroker(*registered_brokers_[i].broker);
+                }
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    Theme::hint("Switches which account places real orders \xE2\x80\x94 Paper "
+               "is a local simulation with no network calls; Alpaca Paper/Live "
+               "route through Alpaca's actual API (Live uses real money) and "
+               "are polled for order status every few seconds in the "
+               "background instead of instantly, like Paper. Switching clears "
+               "the bot's cooldown/open-trade tracking since those reference "
+               "the previous broker's orders.");
 }
 
 std::set<std::string> UiApp::openSymbols() {
@@ -133,7 +220,23 @@ void UiApp::tick(double dt) {
                 std::chrono::system_clock::now().time_since_epoch()).count());
             while (s.prices.size() > 600) s.prices.pop_front();
             while (s.price_timestamps.size() > 600) s.price_timestamps.pop_front();
-            broker_.process(sym, px);
+            // PaperBroker/BacktestBroker's process() is pure local
+            // computation (a map lookup and some arithmetic) -- free
+            // to call every 0.3s. A remote broker's process() makes a
+            // real HTTP request; calling THAT every 0.3s on this
+            // (main GUI) thread is what made Alpaca mode stutter, so
+            // remote brokers are excluded here and polled separately
+            // on a slower, background-threaded cadence instead (see
+            // pollRemoteBrokerInBackground() below).
+            if (!activeBrokerIsRemote()) broker_->process(sym, px);
+        }
+    }
+
+    if (activeBrokerIsRemote()) {
+        broker_poll_accum_ += dt;
+        if (broker_poll_accum_ >= 5.0 && !broker_poll_in_flight_) {
+            broker_poll_accum_ = 0;
+            pollRemoteBrokerInBackground();
         }
     }
 
@@ -152,9 +255,17 @@ void UiApp::tick(double dt) {
             if (it == last_prices_.end()) continue;
             bot_.evaluate(sym, it->second);
         }
-        for (auto& [sym, pos] : broker_.acct().positions) {
-            auto it = last_prices_.find(sym);
-            if (it != last_prices_.end()) broker_.process(sym, it->second);
+        // Same remote-vs-local split as the live_tick_accum_ block
+        // above: PaperBroker's process() is free, AlpacaBroker's is a
+        // real network call this missed on the first pass of the
+        // Alpaca-slowness fix (it bypassed the activeBrokerIsRemote()
+        // guard entirely, still firing every 0.5s per open position --
+        // the actual remaining cause of the multi-second freezes).
+        if (!activeBrokerIsRemote()) {
+            for (auto& [sym, pos] : broker_->acct().positions) {
+                auto it = last_prices_.find(sym);
+                if (it != last_prices_.end()) broker_->process(sym, it->second);
+            }
         }
     }
 }
@@ -170,7 +281,9 @@ void UiApp::draw() {
 
     ImGui::TextColored(Theme::Accent, "C++ TRADER");
     ImGui::SameLine();
-    ImGui::TextDisabled("  REAL-TIME SANDBOX  ·  PAPER");
+    ImGui::TextDisabled("  REAL-TIME SANDBOX");
+    ImGui::SameLine(0, 24);
+    drawBrokerSelector();
     ImGui::Separator();
 
     ImGui::SetNextItemWidth(140);
@@ -198,7 +311,7 @@ void UiApp::draw() {
         ImGui::Text("position in this PAPER account at the last price?");
         ImGui::Separator();
         if (Theme::dangerButton("Yes, panic close", ImVec2(150, 0))) {
-            int n = broker_.panicClose(last_prices_);
+            int n = broker_->panicClose(last_prices_);
             bot_.enabled = false;
             ImGui::CloseCurrentPopup();
             (void)n;
@@ -314,14 +427,22 @@ void UiApp::drawBotPanel() {
 
     ImGui::TextWrapped(
         "Strategy: pure swing-range (last %.0fmin) trading \xE2\x80\x94 rests a BUY "
-        "below the 5-min average (skipped if unreachable vs. the last 120s, or "
-        "if price is already climbing fast), and once filled, rests a SELL near "
-        "the recent swing high. Never exits at a loss until %.0fs old (then "
-        "exits at the best price seen while holding), except a panic sell at "
-        "%.1f%% / $%.2f loss which overrides that at any age. Profit-locks at "
-        "$%.2f. Gated by a 20-week trend check and Yahoo headline sentiment. "
+        "below the 5-min average, pulled down further by blending the 120s low "
+        "with the 5-min low whenever the 5-min low is the deeper of the two "
+        "(skipped if still unreachable vs. the last 120s, or if price is "
+        "already climbing fast), and once filled, rests a SELL near the recent "
+        "swing high. A trailing stop exits the instant price retraces $%.2f or "
+        "%.1f%% off its peak while holding (once at least $%.2f ahead), so a "
+        "reversal doesn't give back the whole gain. Otherwise never exits at a "
+        "loss until %.0fs old (then exits at the best price seen while "
+        "holding), except a panic sell at %.1f%% / $%.2f loss which overrides "
+        "that at any age. Profit-locks at $%.2f. Gated by a 20-week trend check, "
+        "Yahoo headline sentiment, and account-wide risk limits (daily loss "
+        "kill switch, per-symbol exposure cap, trade rate limit). "
         "GA: %s",
-        bot_.swing_window_sec / 60.0, bot_.min_loss_exit_age_sec,
+        bot_.swing_window_sec / 60.0,
+        bot_.trend_reversal_dollars, bot_.trend_reversal_pct, bot_.trend_reversal_arm_dollars,
+        bot_.min_loss_exit_age_sec,
         bot_.panic_loss_pct, bot_.panic_loss_dollars,
         bot_.profit_lock_dollars, bot_.tuner.summary().c_str());
 
@@ -335,9 +456,9 @@ void UiApp::drawBotPanel() {
 void UiApp::drawDashboard() {
     drawBotPanel();
 
-    Account& a = broker_.acct();
-    double mv = broker_.marketValue(last_prices_);
-    double unreal = broker_.totalUnrealized(last_prices_);
+    Account& a = broker_->acct();
+    double mv = broker_->marketValue(last_prices_);
+    double unreal = broker_->totalUnrealized(last_prices_);
     double equity = a.cash + mv;
 
     ImGui::Columns(4, nullptr, false);
@@ -477,7 +598,7 @@ void UiApp::drawPriceChart(const SymbolState& s, float height) {
         dl->AddLine(p0, p1, IM_COL32(79, 140, 255, 255), 1.8f);
     }
 
-    for (auto& o : broker_.acct().orders) {
+    for (auto& o : broker_->acct().orders) {
         if (o.symbol != s.symbol) continue;
         if (o.status != "OPEN" && o.status != "PENDING_PARENT") continue;
         float y = origin.y + size.y - (float)((o.limit_price - lo) / (hi - lo)) * size.y;
@@ -493,7 +614,7 @@ void UiApp::drawPriceChart(const SymbolState& s, float height) {
     // what the bot (or you) actually did is visible directly on the
     // ticker, not just in the orders table below it.
     if (!s.price_timestamps.empty()) {
-        for (auto& o : broker_.acct().orders) {
+        for (auto& o : broker_->acct().orders) {
             if (o.symbol != s.symbol || o.status != "FILLED") continue;
             if (o.filled_ts < s.price_timestamps.front()) continue; // scrolled off
 
@@ -592,7 +713,7 @@ void UiApp::drawSymbolTab(SymbolState& s) {
     // frame — not just on the Dashboard tab.
     ImGui::BeginChild("live_stats", ImVec2(0, 150), true);
     AutoTraderBot::Snapshot snap = bot_.snapshot(s.symbol);
-    Position pos = broker_.position(s.symbol);
+    Position pos = broker_->position(s.symbol);
 
     if (pos.shares > 0) {
         double mv = pos.shares * s.ticker.price;
@@ -670,7 +791,7 @@ void UiApp::drawSymbolTab(SymbolState& s) {
         try {
             int shares = std::atoi(shareBuf);
             double price = std::atof(priceBuf);
-            if (shares > 0 && price > 0) broker_.submitLimit(s.symbol, "BUY", shares, price);
+            if (shares > 0 && price > 0) broker_->submitLimit(s.symbol, "BUY", shares, price);
         } catch (...) {}
     }
     ImGui::SameLine();
@@ -678,7 +799,7 @@ void UiApp::drawSymbolTab(SymbolState& s) {
         try {
             int shares = std::atoi(shareBuf);
             double price = std::atof(priceBuf);
-            if (shares > 0 && price > 0) broker_.submitLimit(s.symbol, "SELL", shares, price);
+            if (shares > 0 && price > 0) broker_->submitLimit(s.symbol, "SELL", shares, price);
         } catch (...) {}
     }
 

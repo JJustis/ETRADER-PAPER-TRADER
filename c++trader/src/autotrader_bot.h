@@ -6,6 +6,7 @@
 #include "strategies/Strategy.h"
 #include "strategies/StrategySignal.h"
 #include "core/DecisionManager.h"
+#include "risk/AccountRiskManager.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -40,7 +41,18 @@
 class AutoTraderBot : public Strategy {
 public:
     AutoTraderBot(BrokerInterface& broker, MarketData& market,
-                 MarketCache& market_cache, DecisionManager& decisions);
+                 MarketCache& market_cache, DecisionManager& decisions,
+                 AccountRiskManager& risk);
+
+    // Live broker switch (Paper / Alpaca-Paper / Alpaca-Live / E*TRADE)
+    // without restarting the app. Clears cooldowns/open-trade tracking
+    // tied to the OLD broker's orders/positions first -- those IDs and
+    // timestamps mean nothing against a different broker's account,
+    // and holding onto them could make e.g. onCooldown() or trackFills()
+    // reference state that no longer corresponds to anything real.
+    // price_history_/sentiment/weekly-trend caches are left alone since
+    // those are market-data observations, not broker-account state.
+    void setBroker(BrokerInterface& broker);
 
     bool enabled = false;
     double trade_dollars = 1000.0;
@@ -57,6 +69,19 @@ public:
     double min_loss_exit_age_sec = 300.0;
     double panic_loss_pct = -5.0;     // sell immediately if unrealized % loss crosses this
     double panic_loss_dollars = -50.0; // sell immediately if unrealized $ loss crosses this
+
+    // Trend-reversal trailing stop: once the position has pulled
+    // ahead by at least trend_reversal_arm_dollars, track the peak
+    // price seen while holding and exit the instant live price
+    // retraces trend_reversal_dollars or trend_reversal_pct (whichever
+    // triggers first) below that peak -- catches a stock "starting to
+    // fail" and gets out before the whole gain (or $5, whichever is
+    // less) round-trips back to even. Independent of profit_lock_dollars
+    // (a fixed target) and panic_loss_* (a fixed floor) -- this one
+    // moves with the peak.
+    double trend_reversal_dollars = 5.0;
+    double trend_reversal_pct = 1.0;
+    double trend_reversal_arm_dollars = 1.0;
 
     std::deque<std::string> log; // newest first, capped
     std::function<void()> on_update;
@@ -90,10 +115,11 @@ public:
     Snapshot snapshot(const std::string& symbol);
 
 private:
-    BrokerInterface& broker_;
+    BrokerInterface* broker_;
     MarketData& market_;
     MarketCache& market_cache_;
     DecisionManager& decisions_;
+    AccountRiskManager& risk_;
     std::mutex mu_; // guards shared maps touched by background threads
 
     std::map<std::string, double> last_trade_ts_;
@@ -145,7 +171,8 @@ private:
     // broker themselves. consumeDecision() is what actually places
     // orders, after decide() has had a chance to weigh this
     // strategy's signal against any others registered for the symbol.
-    void buyLow(const std::string& symbol, double live_price, double swing_avg, int sentiment);
+    void buyLow(const std::string& symbol, double live_price, double swing_avg, int sentiment,
+               double swing_low_5min = 0.0);
     void sellHigh(const std::string& symbol, Position pos, double swing_high);
     void sellAll(const std::string& symbol, double price, Position pos, const std::string& reason);
     void consumeDecision(const std::string& symbol);

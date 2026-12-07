@@ -1,0 +1,7 @@
+# Local credentials/state files -- never commit real API keys or
+# per-machine paper-trading state. These live outside the repo
+# (home directory) by default (see AlpacaCredentials.h /
+# PersistenceStore.h), but this is a defense-in-depth guard in case
+# a similar file ever lands inside the repo tree.
+*.cpptrader_alpaca.json
+*.cpptrader_state.json

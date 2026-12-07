@@ -53,6 +53,23 @@ public:
     UiApp(BrokerInterface& broker, MarketData& market, AutoTraderBot& bot,
          MarketCache& market_cache, DecisionManager& decisions);
 
+    // Live broker switch -- see AutoTraderBot::setBroker's comment for
+    // why this is a pointer reassignment rather than a restart. Also
+    // forwards the switch to bot_ so both halves of the app point at
+    // the same broker.
+    void setBroker(BrokerInterface& broker);
+
+    // Registers a broker as selectable in the top-of-app dropdown
+    // (Paper / Alpaca Paper / Alpaca Live / ...). `label` is shown in
+    // the dropdown. The first broker registered becomes the
+    // initially-selected one. `is_remote` marks brokers whose
+    // process() makes a real network call (Alpaca, E*TRADE) so tick()
+    // polls them on a slow, background-threaded cadence instead of
+    // PaperBroker's free, synchronous, every-0.3s local check --
+    // calling a remote process() at local-broker speed is what made
+    // the UI stutter before this flag existed.
+    void registerBroker(const std::string& label, BrokerInterface& broker, bool is_remote = false);
+
     void openSymbol(const std::string& symbol, bool select);
     std::set<std::string> openSymbols();
 
@@ -64,7 +81,7 @@ public:
     void tick(double dt);
 
 private:
-    BrokerInterface& broker_;
+    BrokerInterface* broker_;
     MarketData& market_;
     AutoTraderBot& bot_;
     MarketCache& market_cache_;
@@ -77,6 +94,20 @@ private:
     char lookup_buf_[32] = "";
 
     double live_tick_accum_ = 0, bot_tick_accum_ = 0, quote_poll_accum_ = 0;
+    double broker_poll_accum_ = 0;
+    bool broker_poll_in_flight_ = false;
+
+    struct RegisteredBroker {
+        std::string label;
+        BrokerInterface* broker;
+        bool is_remote;
+    };
+    std::vector<RegisteredBroker> registered_brokers_;
+    int active_broker_idx_ = -1;
+    void drawBrokerSelector();
+
+    bool activeBrokerIsRemote() const;
+    void pollRemoteBrokerInBackground();
 
     void requestQuote(const std::string& symbol, bool full);
     void drawDashboard();
