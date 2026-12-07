@@ -156,7 +156,13 @@ private:
     std::vector<double> windowedPrices(const std::string& symbol);
     bool swingRange(const std::string& symbol, double& low, double& high);
     bool swingAverage(const std::string& symbol, double& avg);
-    double recentMomentumPct(const std::string& symbol, double lookback_sec = 20.0);
+    // 90s default (was 20s) -- a 20s window could see "calm" in the
+    // gaps between pushes of a multi-minute breakout, letting a buy
+    // through mid-rally instead of catching a genuine dip. 90s is
+    // long enough to reflect a sustained climb while still being much
+    // shorter than the 5-min swing window the rest of the strategy
+    // is built around.
+    double recentMomentumPct(const std::string& symbol, double lookback_sec = 90.0);
     bool recentRange120s(const std::string& symbol, double& low, double& high);
 
     bool needsWeeklyRefresh(const std::string& symbol);
