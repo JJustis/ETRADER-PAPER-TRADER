@@ -59,6 +59,12 @@ public:
     // the same broker.
     void setBroker(BrokerInterface& broker);
 
+    // The currently active broker -- e.g. so main.cpp can open tabs
+    // for whatever positions it actually holds, which may differ from
+    // the PaperBroker instance passed to the constructor once the
+    // user has switched to Alpaca.
+    BrokerInterface& activeBroker() { return *broker_; }
+
     // Registers a broker as selectable in the top-of-app dropdown
     // (Paper / Alpaca Paper / Alpaca Live / ...). `label` is shown in
     // the dropdown. The first broker registered becomes the

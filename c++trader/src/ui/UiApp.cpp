@@ -497,10 +497,10 @@ void UiApp::drawDashboard() {
     }
 
     ImGui::Text("Positions");
-    if (ImGui::BeginTable("positions", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+    if (ImGui::BeginTable("positions", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("Symbol"); ImGui::TableSetupColumn("Shares");
         ImGui::TableSetupColumn("Avg"); ImGui::TableSetupColumn("Last");
-        ImGui::TableSetupColumn("Unrealized");
+        ImGui::TableSetupColumn("Sell target"); ImGui::TableSetupColumn("Unrealized");
         ImGui::TableHeadersRow();
         for (auto& [sym, pos] : a.positions) {
             if (pos.shares <= 0) continue;
@@ -511,6 +511,24 @@ void UiApp::drawDashboard() {
             auto it = last_prices_.find(sym);
             double last = it != last_prices_.end() ? it->second : 0.0;
             ImGui::TableNextColumn(); ImGui::Text("%.2f", last);
+
+            // The resting autobot SELL order's limit price for this
+            // symbol, if one exists -- "where the bot is intending to
+            // get out," distinct from Last (where the price actually
+            // is right now).
+            ImGui::TableNextColumn();
+            Order* sellOrder = nullptr;
+            for (auto& o : a.orders) {
+                if (o.symbol == sym && o.side == "SELL" &&
+                    (o.status == "OPEN" || o.status == "SUBMITTING") &&
+                    o.note.rfind("autobot", 0) == 0) {
+                    sellOrder = &o;
+                    break;
+                }
+            }
+            if (sellOrder) ImGui::Text("%.2f", sellOrder->limit_price);
+            else ImGui::TextDisabled("-");
+
             ImGui::TableNextColumn();
             double u = (last - pos.avg_price) * pos.shares;
             ImGui::TextColored(u >= 0 ? Theme::Up : Theme::Down,

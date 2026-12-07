@@ -2,6 +2,7 @@
 #include "../brokers/PaperBroker.h"
 #include "../autotrader_bot.h"
 #include <string>
+#include <vector>
 
 // Phase 7 follow-up: saves/restores paper-trading state (accounts,
 // positions, order history, bot settings, GA genome) to a JSON file
@@ -21,13 +22,20 @@ public:
     // Writes broker accounts + bot settings/GA genome to disk.
     // Throws std::runtime_error on a write failure (caller decides
     // whether that's worth surfacing to the user or swallowing).
-    void save(const PaperBroker& broker, const AutoTraderBot& bot) const;
+    // open_symbols is optional -- an empty list just means no tabs
+    // were open (or the caller doesn't track them), not an error.
+    void save(const PaperBroker& broker, const AutoTraderBot& bot,
+             const std::vector<std::string>& open_symbols = {}) const;
 
     // Returns false (no-op) if the file doesn't exist yet — a fresh
     // install/first launch, not an error. Throws std::runtime_error on
     // a malformed file (so a corrupted save doesn't silently produce
-    // a half-restored, inconsistent bot state).
-    bool load(PaperBroker& broker, AutoTraderBot& bot) const;
+    // a half-restored, inconsistent bot state). out_open_symbols is
+    // populated with whatever symbol tabs were open at save time (may
+    // be empty even on a successful load, for saves made before this
+    // field existed, or if nothing was open).
+    bool load(PaperBroker& broker, AutoTraderBot& bot,
+             std::vector<std::string>* out_open_symbols = nullptr) const;
 
     static std::string defaultPath();
 

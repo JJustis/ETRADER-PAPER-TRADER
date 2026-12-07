@@ -23,6 +23,59 @@ TEST(load_on_missing_file_returns_false_without_throwing) {
     ASSERT_FALSE(loaded);
 }
 
+TEST(save_then_load_round_trips_open_symbol_tabs) {
+    std::string path = tempPath();
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
+        store.save(broker, bot, {"AAPL", "MSFT", "TSLL"});
+    }
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
+        std::vector<std::string> openSymbols;
+        bool loaded = store.load(broker, bot, &openSymbols);
+        ASSERT_TRUE(loaded);
+        ASSERT_EQ(openSymbols.size(), 3u);
+        ASSERT_EQ(openSymbols[0], std::string("AAPL"));
+        ASSERT_EQ(openSymbols[1], std::string("MSFT"));
+        ASSERT_EQ(openSymbols[2], std::string("TSLL"));
+    }
+    std::remove(path.c_str());
+}
+
+TEST(load_without_out_param_does_not_crash_on_saved_open_symbols) {
+    std::string path = tempPath();
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
+        store.save(broker, bot, {"AAPL"});
+    }
+    {
+        PersistenceStore store(path);
+        PaperBroker broker(10000.0);
+        MarketData market;
+        MarketCache cache;
+        DecisionManager decisions(50.0);
+        AccountRiskManager risk; AutoTraderBot bot(broker, market, cache, decisions, risk);
+        bool loaded = store.load(broker, bot); // no out_open_symbols -- backward compatible call
+        ASSERT_TRUE(loaded);
+    }
+    std::remove(path.c_str());
+}
+
 TEST(save_then_load_round_trips_account_cash_and_positions) {
     std::string path = tempPath();
     {

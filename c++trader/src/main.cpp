@@ -105,8 +105,9 @@ int main() {
 
     PersistenceStore store;
     bool restored = false;
+    std::vector<std::string> savedOpenSymbols;
     try {
-        restored = store.load(broker, bot);
+        restored = store.load(broker, bot, &savedOpenSymbols);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "PersistenceStore::load failed: %s\n", e.what());
     }
@@ -114,23 +115,40 @@ int main() {
     // Open a couple of default symbols so there's something to watch
     // immediately, matching the Python app's default startup symbols.
     // Only when there's no restored session -- a saved state already
-    // implies the user had specific symbols/positions open, and
-    // forcing AAPL/MSFT back open every launch would be noise once
-    // persistence exists.
+    // implies the user had specific tabs open, and forcing AAPL/MSFT
+    // back open every launch would be noise once persistence exists.
     if (!restored) {
         app.openSymbol("AAPL", true);
         app.openSymbol("MSFT", false);
-    } else {
-        for (auto& [sym, pos] : broker.acct().positions) {
-            if (pos.shares > 0) app.openSymbol(sym, false);
+    } else if (!savedOpenSymbols.empty()) {
+        // Restore the exact tabs that were open last session, not
+        // just whatever symbols happen to have a filled position --
+        // a watched-but-not-yet-bought symbol's tab was otherwise
+        // silently dropped on every restart.
+        for (size_t i = 0; i < savedOpenSymbols.size(); ++i) {
+            app.openSymbol(savedOpenSymbols[i], i == 0);
         }
-        if (!broker.acct().positions.empty()) {
-            app.openSymbol(broker.acct().positions.begin()->first, true);
-        }
+    }
+
+    // Always open a tab for every symbol the ACTIVE broker currently
+    // holds shares in, regardless of which branch above ran or
+    // whether that symbol was in the saved tab list -- a held
+    // position should never be invisible just because its tab wasn't
+    // open at last save. Checked against the active broker (not
+    // necessarily the local PaperBroker instance) since Alpaca's
+    // positions are restored fresh from Alpaca's own records each
+    // launch (see AlpacaBroker::loadAccount) and wouldn't necessarily
+    // overlap with a PaperBroker-era saved tab list anyway.
+    for (auto& [sym, pos] : app.activeBroker().acct().positions) {
+        if (pos.shares > 0) app.openSymbol(sym, false);
     }
 
     auto lastFrame = std::chrono::steady_clock::now();
     double saveAccum = 0.0;
+    auto currentOpenSymbols = [&app]() {
+        auto s = app.openSymbols();
+        return std::vector<std::string>(s.begin(), s.end());
+    };
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
@@ -159,7 +177,7 @@ int main() {
         saveAccum += dt;
         if (saveAccum >= 30.0) {
             saveAccum = 0.0;
-            try { store.save(broker, bot); }
+            try { store.save(broker, bot, currentOpenSymbols()); }
             catch (const std::exception& e) {
                 std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
             }
@@ -182,7 +200,7 @@ int main() {
         glfwSwapBuffers(window);
     }
 
-    try { store.save(broker, bot); }
+    try { store.save(broker, bot, currentOpenSymbols()); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
     }

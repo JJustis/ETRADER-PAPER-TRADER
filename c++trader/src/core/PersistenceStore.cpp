@@ -98,7 +98,8 @@ std::string PersistenceStore::defaultPath() {
 
 PersistenceStore::PersistenceStore(std::string path) : path_(std::move(path)) {}
 
-void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot) const {
+void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
+                            const std::vector<std::string>& open_symbols) const {
     json j;
     j["version"] = 1;
 
@@ -107,6 +108,7 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot)
         accountsJson[name] = accountToJson(acct);
     }
     j["accounts"] = accountsJson;
+    j["open_symbols"] = open_symbols;
     j["current_account"] = broker.current();
 
     j["bot"] = {
@@ -147,7 +149,8 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot)
     out << j.dump(2);
 }
 
-bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot) const {
+bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot,
+                            std::vector<std::string>* out_open_symbols) const {
     std::ifstream in(path_);
     if (!in) return false; // no save file yet -- not an error
 
@@ -165,6 +168,9 @@ bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot) const {
     }
     if (j.contains("current_account")) {
         broker.setCurrent(j["current_account"].get<std::string>());
+    }
+    if (out_open_symbols && j.contains("open_symbols")) {
+        *out_open_symbols = j["open_symbols"].get<std::vector<std::string>>();
     }
 
     if (j.contains("bot")) {
