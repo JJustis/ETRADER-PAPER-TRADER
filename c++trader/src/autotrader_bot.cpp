@@ -478,22 +478,25 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
 
     // Loss-guaranteed guard: sellHigh() will eventually rest its exit
     // at swing_high (see its own comment -- the real high itself, no
-    // discount). If that's already at or barely above this buy's cap,
-    // the position would open with no real room for a profitable
-    // exit -- buying now would mean immediately needing a NEW high to
-    // form before there's anywhere to sell for a gain, which is a bet
-    // on a future move rather than "this is a real swing-range entry."
-    // Requires at least swingBufferPct() of headroom between cap and
-    // the current swing high, the same margin the strategy already
-    // uses elsewhere, rather than a separate arbitrary threshold.
+    // discount). If that's already at or below this buy's cap, the
+    // position would open with literally nowhere to sell for a gain --
+    // buying now would mean immediately needing a NEW high to form
+    // first, which is a bet on a future move rather than "this is a
+    // real swing-range entry." Only requires swing_high > cap (any
+    // real positive spread), not a margin on top of that -- an earlier
+    // version additionally required clearing swingBufferPct() of
+    // headroom, but that's a GA-evolved ENTRY AGGRESSIVENESS knob
+    // (tuned by past trade P/L), not a gate on whether a trade should
+    // be allowed to happen at all; folding it into this guard meant a
+    // conservative genome (small buffer_pct) could make this guard
+    // reject almost every setup even when a perfectly real, if
+    // narrow, profit opportunity existed.
     if (have_high) {
-        double minViableHigh = cap * (1.0 + swingBufferPct());
-        if (swing_high <= minViableHigh) {
+        if (swing_high <= cap) {
             char buf[200];
             std::snprintf(buf, sizeof(buf),
-                "skipping buy: swing high $%.2f leaves no real profit room "
-                "above cap $%.2f \xE2\x80\x94 would be a losing setup from the start",
-                swing_high, cap);
+                "skipping buy: swing high $%.2f is at or below cap $%.2f "
+                "\xE2\x80\x94 no room to sell for a gain", swing_high, cap);
             maybeLogStatus(symbol, buf);
             return;
         }

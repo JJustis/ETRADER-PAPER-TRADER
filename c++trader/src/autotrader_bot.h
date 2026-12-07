@@ -185,7 +185,13 @@ private:
         double computed_ts = 0;
     };
     std::map<std::string, SwingSnapshot> swing_snapshot_;
-    static constexpr double kSwingRefreshSec = 300.0;
+    // 60s (was 300s) -- the user found the 5-min cadence let a buy
+    // order rest against a 5-min low that had gone stale (price moved
+    // on, the real current low is now higher), resting unreachable for
+    // up to 5 minutes before ever re-checking. The actual swing WINDOW
+    // is still 5 minutes (swing_window_sec) -- only how often that
+    // window's low/high/avg get recomputed changed.
+    static constexpr double kSwingRefreshSec = 60.0;
     const SwingSnapshot& cachedSwingSnapshot(const std::string& symbol);
     // 90s default (was 20s) -- a 20s window could see "calm" in the
     // gaps between pushes of a multi-minute breakout, letting a buy
