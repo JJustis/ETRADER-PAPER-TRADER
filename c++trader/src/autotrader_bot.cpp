@@ -681,7 +681,6 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!dataStale) recordPrice(symbol, live_price);
     trackFills(symbol);
     if (needsResearch(symbol)) research(symbol);
-    if (onCooldown(symbol)) return;
 
     Position pos = broker_->position(symbol);
     int sentiment;
@@ -804,6 +803,22 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         } else {
             maybeLogStatus(symbol, "holding, not enough swing history for a sell target yet");
         }
+        return;
+    }
+
+    // Cooldown only throttles NEW entries -- it used to gate this
+    // whole function (including profit-lock/trend-reversal/panic/TP
+    // exits above), which meant once a SELL order was placed and
+    // markTraded() armed the cooldown, an open position's exit
+    // conditions stopped being re-evaluated for the entire cooldown
+    // window. If that SELL didn't fill in time (a plain limit order
+    // resting slightly off a moving market, or Alpaca's async
+    // placement/polling latency), the position sat completely
+    // unmanaged -- no retry, no reprice -- until cooldown expired,
+    // which looked exactly like "big unrealized profit, bot did
+    // nothing" even though the log showed a SELL had been attempted.
+    if (onCooldown(symbol)) {
+        maybeLogStatus(symbol, "no buy: on cooldown");
         return;
     }
 
