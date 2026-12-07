@@ -224,6 +224,20 @@ bool AutoTraderBot::swingAverage(const std::string& symbol, double& avg) {
     return true;
 }
 
+const AutoTraderBot::SwingSnapshot& AutoTraderBot::cachedSwingSnapshot(const std::string& symbol) {
+    double now = nowTs();
+    SwingSnapshot& snap = swing_snapshot_[symbol]; // default-constructed (computed_ts=0) on first use -- always stale
+    if (now - snap.computed_ts < kSwingRefreshSec) return snap;
+
+    double low = 0, high = 0, avg = 0;
+    snap.has_range = swingRange(symbol, low, high);
+    if (snap.has_range) { snap.low = low; snap.high = high; }
+    snap.has_avg = swingAverage(symbol, avg);
+    if (snap.has_avg) snap.avg = avg;
+    snap.computed_ts = now;
+    return snap;
+}
+
 double AutoTraderBot::recentMomentumPct(const std::string& symbol, double lookback_sec) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = price_history_.find(symbol);
@@ -743,9 +757,15 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     int sentiment;
     { std::lock_guard<std::mutex> lk(mu_); sentiment = sentiment_score_[symbol]; }
 
-    double swingHigh = 0, swingLow = 0, swingAvg = 0;
-    bool haveHigh = swingRange(symbol, swingLow, swingHigh);
-    bool haveAvg = swingAverage(symbol, swingAvg);
+    // Refreshed on a fixed 5-minute cadence (not recalculated fresh
+    // every 0.5s tick from the continuously-sliding window) so buy/
+    // sell targets hold steady long enough for a resting order to
+    // actually have a chance to fill instead of drifting with every
+    // tick.
+    const SwingSnapshot& snap = cachedSwingSnapshot(symbol);
+    bool haveHigh = snap.has_range;
+    bool haveAvg = snap.has_avg;
+    double swingLow = snap.low, swingHigh = snap.high, swingAvg = snap.avg;
 
     if (pos.shares > 0) {
         double unrealized = (live_price - pos.avg_price) * pos.shares;

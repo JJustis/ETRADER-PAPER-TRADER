@@ -168,6 +168,25 @@ private:
     std::vector<double> windowedPrices(const std::string& symbol);
     bool swingRange(const std::string& symbol, double& low, double& high);
     bool swingAverage(const std::string& symbol, double& avg);
+
+    // swingRange()/swingAverage() read a CONTINUOUSLY sliding 5-min
+    // window, so calling them fresh every 0.5s tick means the buy/sell
+    // targets drift almost constantly -- partly what made standing
+    // orders get cancelled-and-repriced before they could fill (the
+    // cancel-vs-already-fillable guards elsewhere help, but a target
+    // that never holds still for more than a tick or two still thrashes
+    // more than necessary). cachedSwingSnapshot() instead refreshes the
+    // low/high/avg on a fixed 5-minute cadence per symbol and holds
+    // that value steady in between, regardless of how often evaluate()
+    // itself runs.
+    struct SwingSnapshot {
+        bool has_range = false, has_avg = false;
+        double low = 0, high = 0, avg = 0;
+        double computed_ts = 0;
+    };
+    std::map<std::string, SwingSnapshot> swing_snapshot_;
+    static constexpr double kSwingRefreshSec = 300.0;
+    const SwingSnapshot& cachedSwingSnapshot(const std::string& symbol);
     // 90s default (was 20s) -- a 20s window could see "calm" in the
     // gaps between pushes of a multi-minute breakout, letting a buy
     // through mid-rally instead of catching a genuine dip. 90s is
