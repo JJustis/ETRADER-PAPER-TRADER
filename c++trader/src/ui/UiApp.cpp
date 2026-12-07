@@ -314,7 +314,17 @@ void UiApp::draw() {
             int n = broker_->panicClose(last_prices_);
             bot_.enabled = false;
             ImGui::CloseCurrentPopup();
-            (void)n;
+            // Surfaced in the bot log (not just discarded) so there's
+            // visible confirmation something happened -- for a remote
+            // broker, the SELL orders placed here are async and won't
+            // show as FILLED/closed for a few seconds (see
+            // AlpacaBroker::submitLimit/UiApp::pollRemoteBrokerInBackground),
+            // so "n orders placed" is the honest immediate signal,
+            // not "n positions closed".
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "PANIC CLOSE: %d sell order(s) placed", n);
+            bot_.log.push_front(buf);
+            while (bot_.log.size() > 200) bot_.log.pop_back();
         }
         ImGui::SameLine();
         if (ImGui::Button("Cancel", ImVec2(100, 0))) {
