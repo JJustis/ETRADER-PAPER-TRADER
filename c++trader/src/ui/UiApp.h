@@ -136,7 +136,10 @@ private:
 
     ClassicSwingBot* classic_bot_ = nullptr; // nullptr unless registerClassicBot() was called
     VolAdaptiveBot* vol_bot_ = nullptr;      // nullptr unless registerVolAdaptiveBot() was called
-    enum class ActiveStrategy { Current, Classic, VolAdaptive };
+    // Original is the same trading system that powers the local Paper
+    // broker, exposed as an explicit choice so it can be selected as the
+    // Alpaca-facing mirror without maintaining a second copy of the rules.
+    enum class ActiveStrategy { Current, Original, Classic, VolAdaptive };
     ActiveStrategy active_strategy_ = ActiveStrategy::Current;
     void drawStrategySelector();
     void drawClassicBotPanel();

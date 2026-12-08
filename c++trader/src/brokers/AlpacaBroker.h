@@ -117,6 +117,12 @@ public:
     // EtradeBroker::fetchSandboxQuote.
     double fetchQuote(const std::string& symbol);
 
+    // Fetches the last trade plus the current best bid/ask from Alpaca's
+    // market-data feed. A last trade is useful for display, but a limit
+    // BUY can only fill against the ask and a limit SELL can only fill
+    // against the bid.
+    Quote fetchMarketQuote(const std::string& symbol);
+
     // Places a true market order (no limit price, fills at whatever
     // the current market price is) for either side. Originally
     // SELL-only (the UI's manual "Sell now" action, which needs to

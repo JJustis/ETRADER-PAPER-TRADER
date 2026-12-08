@@ -293,3 +293,26 @@ TEST(fetch_quote_parses_latest_trade_price) {
     double px = b->fetchQuote("AAPL");
     ASSERT_NEAR(px, 182.5, 0.001);
 }
+
+TEST(fetch_market_quote_parses_bid_and_ask) {
+    auto b = makeBroker([](const std::string&, const std::string& url,
+                           const std::string&, const std::string&, const std::string&) {
+        if (url.find("/account") != std::string::npos) {
+            return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+        }
+        if (url.find("/trades/latest") != std::string::npos) {
+            return json({{"trade", {{"p", 64.53}}}}).dump();
+        }
+        if (url.find("/quotes/latest") != std::string::npos) {
+            return json({{"quote", {{"bp", 64.50}, {"bs", 100},
+                                      {"ap", 64.55}, {"as", 200}}}}).dump();
+        }
+        return json::array().dump();
+    });
+    b->loadAccount();
+    Quote q = b->fetchMarketQuote("RBLX");
+    ASSERT_NEAR(q.price, 64.53, 0.001);
+    ASSERT_NEAR(q.bid, 64.50, 0.001);
+    ASSERT_NEAR(q.ask, 64.55, 0.001);
+    ASSERT_TRUE(q.has_bid_ask);
+}

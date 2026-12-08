@@ -158,7 +158,6 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
         {"trades_since_evolve", bot.tuner.tradesSinceEvolve()},
         {"generation", bot.tuner.generation()},
     };
-
     std::ofstream out(path_);
     if (!out) throw std::runtime_error("PersistenceStore::save: cannot open " + path_);
     out << j.dump(2);

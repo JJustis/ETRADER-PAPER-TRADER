@@ -83,6 +83,26 @@ public:
         return nowTs() - it->second.anchor_fetched_at;
     }
 
+    // Return the most recent provider quote, rather than the current
+    // display price. The latter may be a locally simulated ticker value
+    // between polls and must not be used to decide whether a real remote
+    // order crossed its cap.
+    bool anchorPrice(const std::string& symbol, double& price) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = cache_.find(symbol);
+        if (it == cache_.end() || !it->second.has_anchor) return false;
+        price = it->second.last_real_quote.price;
+        return price > 0;
+    }
+
+    bool anchorQuote(const std::string& symbol, Quote& quote) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = cache_.find(symbol);
+        if (it == cache_.end() || !it->second.has_anchor) return false;
+        quote = it->second.last_real_quote;
+        return quote.price > 0 || quote.has_bid_ask;
+    }
+
     // Current displayable price + its source (for the UI badge), not
     // gated on anchor freshness — this is "what's on screen right
     // now," separate from "is it safe to trade on."

@@ -602,3 +602,26 @@ double AlpacaBroker::fetchQuote(const std::string& symbol) {
     json j = json::parse(body);
     return j["trade"].value("p", 0.0);
 }
+
+Quote AlpacaBroker::fetchMarketQuote(const std::string& symbol) {
+    if (!account_loaded_) throw std::runtime_error("AlpacaBroker: call loadAccount() first");
+
+    std::string tradeBody = authedRequest(
+        "GET", data_base_url_ + "/stocks/" + symbol + "/trades/latest");
+    std::string quoteBody = authedRequest(
+        "GET", data_base_url_ + "/stocks/" + symbol + "/quotes/latest");
+    json trade = json::parse(tradeBody);
+    json quote = json::parse(quoteBody);
+
+    Quote out;
+    out.symbol = symbol;
+    out.price = trade["trade"].value("p", 0.0);
+    out.bid = quote["quote"].value("bp", 0.0);
+    out.ask = quote["quote"].value("ap", 0.0);
+    out.bid_size = quote["quote"].value("bs", int64_t{0});
+    out.ask_size = quote["quote"].value("as", int64_t{0});
+    out.has_bid_ask = out.bid > 0.0 && out.ask > 0.0;
+    out.fetched_at = nowTs();
+    out.source = DataSource::Live;
+    return out;
+}

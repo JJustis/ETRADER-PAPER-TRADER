@@ -1,4 +1,5 @@
 #include "autotrader_bot.h"
+#include "brokers/AlpacaBroker.h"
 #include "risk/RiskManager.h"
 #include <algorithm>
 #include <chrono>
@@ -285,10 +286,18 @@ void AutoTraderBot::maybeInstantBuyOnDip(const std::string& symbol, double live_
 
     if (live_price > existing->limit_price) return; // dip hasn't actually reached the standing order's limit yet
 
-    double low30, high30;
-    double fillPrice = existing->limit_price; // fallback if 30s history isn't available yet
-    if (recentRangeWindow(symbol, 30.0, low30, high30)) fillPrice = low30;
-    fillPrice = std::round(fillPrice * 100.0) / 100.0;
+    double low30 = existing->limit_price, high30 = 0.0;
+    if (recentRangeWindow(symbol, 30.0, low30, high30)) {
+        // A price that was seen earlier in the window cannot be filled
+        // retroactively. Keep that low as the target, but make the new
+        // limit marketable against the CURRENT ask, never above the
+        // original cap. This preserves the cap while avoiding a new
+        // order that is immediately placed below the ask and waits again.
+    }
+    double fillPrice = std::min(existing->limit_price,
+                                std::max(low30, live_price));
+    fillPrice = std::min(existing->limit_price,
+                         std::round(fillPrice * 100.0) / 100.0);
     int shares = existing->shares;
 
     try {
@@ -298,8 +307,8 @@ void AutoTraderBot::maybeInstantBuyOnDip(const std::string& symbol, double live_
         markTraded(symbol);
         char buf[200];
         std::snprintf(buf, sizeof(buf),
-            "INSTANT BUY %d %s @ $%.2f (lowest in last 30s, live $%.2f reached limit $%.2f)",
-            shares, symbol.c_str(), fillPrice, live_price, existing->limit_price);
+            "INSTANT BUY %d %s @ $%.2f (30s low $%.2f, current ask $%.2f, cap $%.2f)",
+            shares, symbol.c_str(), fillPrice, low30, live_price, existing->limit_price);
         note(buf);
     } catch (const std::exception& e) {
         note("INSTANT BUY failed " + symbol + ": " + e.what());
@@ -318,10 +327,16 @@ void AutoTraderBot::maybeInstantSellOnRise(const std::string& symbol, double liv
 
     if (live_price < existing->limit_price) return; // rise hasn't actually reached the standing order's limit yet
 
-    double low30, high30;
-    double fillPrice = existing->limit_price; // fallback if 30s history isn't available yet
-    if (recentRangeWindow(symbol, 30.0, low30, high30)) fillPrice = high30;
-    fillPrice = std::round(fillPrice * 100.0) / 100.0;
+    double low30 = 0.0, high30 = existing->limit_price;
+    if (recentRangeWindow(symbol, 30.0, low30, high30)) {
+        // As on the buy side, a prior high is not executable now. Use the
+        // current bid when it is below that high, while never accepting
+        // less than the original sell limit.
+    }
+    double fillPrice = std::max(existing->limit_price,
+                                std::min(high30, live_price));
+    fillPrice = std::max(existing->limit_price,
+                         std::round(fillPrice * 100.0) / 100.0);
     int shares = existing->shares;
 
     try {
@@ -443,7 +458,7 @@ bool AutoTraderBot::standingAutobotOrder(const std::string& symbol,
         // placed ANOTHER one, duplicating trades for any remote
         // broker (PaperBroker never showed this since its orders go
         // OPEN synchronously/instantly).
-        if (o.symbol == symbol && o.side == side &&
+        if (o.symbol == symbol && o.side == side && o.limit_price > 0.0 &&
             (o.status == "OPEN" || o.status == "SUBMITTING") &&
             o.note.rfind("autobot", 0) == 0) {
             out = &o;
@@ -789,6 +804,43 @@ void AutoTraderBot::sellAll(const std::string& symbol, double price, Position po
     // enough to actually fill -- the exact reported symptom of "big
     // unrealized profit, bot logs a SELL every tick, nothing closes."
     // Mirrors consumeDecision()'s already-fillable check.
+    // A forced exit must actually get out of the position on a remote
+    // broker. A limit at the last trade can sit forever when the real bid
+    // is lower (especially for a thin name such as VEEA). Alpaca already
+    // exposes a true market-sell path for this exact safety case.
+    if (auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_)) {
+        // Market orders have limit_price == 0 and are intentionally not
+        // returned by standingAutobotOrder(). Find an active forced market
+        // order explicitly so the next 0.5s tick does not submit another
+        // one while the previous async request is pending.
+        for (auto& o : broker_->acct().orders) {
+            if (o.symbol == symbol && o.side == "SELL" &&
+                (o.status == "OPEN" || o.status == "SUBMITTING") &&
+                o.note.find("forced market sell") != std::string::npos) {
+                return;
+            }
+        }
+
+        Order* existing = nullptr;
+        if (standingAutobotOrder(symbol, "SELL", existing)) {
+            broker_->cancel(existing->id);
+        }
+        broker_->cancelAutobotOrders(symbol);
+        try {
+            alpaca->submitMarketSell(
+                symbol, pos.shares, "autobot (forced market sell: " + reason + ")");
+            markTraded(symbol);
+            char buf[180];
+            std::snprintf(buf, sizeof(buf),
+                         "MARKET SELL %d %s [forced: %s]",
+                         pos.shares, symbol.c_str(), reason.c_str());
+            note(buf);
+        } catch (const std::exception& e) {
+            note("MARKET SELL failed " + symbol + ": " + e.what());
+        }
+        return;
+    }
+
     Order* existing = nullptr;
     if (standingAutobotOrder(symbol, "SELL", existing)) {
         if (price >= existing->limit_price) return; // already fillable -- let it sit
@@ -894,6 +946,11 @@ void AutoTraderBot::handleManualOverride(const std::string& symbol, double live_
 void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!enabled || live_price <= 0) return;
 
+    // A buy-side instant conversion opens a new position, so it must not
+    // be driven by a stale quote anchor. The remote UI path supplies the
+    // real anchor price (not LiveTicker's simulated display price).
+    bool dataStale = market_cache_.isStale(symbol);
+
     // Manual override replaces this bot's own decision for this
     // symbol entirely -- checked before any of the normal swing/
     // staleness/sentiment logic below, since a user-set fixed price
@@ -913,10 +970,17 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     // it to an immediate fill at the lowest price actually seen in
     // the last 30s instead of waiting for the broker's own book to
     // match the resting limit naturally.
-    maybeInstantBuyOnDip(symbol, live_price);
+    double buy_trigger_price = live_price;
+    double sell_trigger_price = live_price;
+    Quote anchor;
+    if (market_cache_.anchorQuote(symbol, anchor) && anchor.has_bid_ask) {
+        buy_trigger_price = anchor.ask;
+        sell_trigger_price = anchor.bid;
+    }
+    if (!dataStale) maybeInstantBuyOnDip(symbol, buy_trigger_price);
     // Symmetric sell-side trigger -- scoped to symbols with an open
     // SELL order resting, not to held positions.
-    maybeInstantSellOnRise(symbol, live_price);
+    maybeInstantSellOnRise(symbol, sell_trigger_price);
     // Phase 3 safety requirement: never treat stale/missing data as a
     // valid trading opportunity. Exits (sell/panic-sell/force-exit)
     // are still allowed on stale data below — getting out of a
@@ -924,7 +988,6 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     // position may be opened while the symbol's quote anchor is
     // stale. See market/MarketCache.h for why this checks anchor age
     // rather than refusing to act on simulated ticks outright.
-    bool dataStale = market_cache_.isStale(symbol);
     if (dataStale) {
         maybeLogStatus(symbol, "data stale (" +
                       std::to_string(static_cast<int>(market_cache_.anchorAgeSec(symbol))) +

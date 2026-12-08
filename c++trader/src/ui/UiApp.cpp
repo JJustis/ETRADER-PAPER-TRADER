@@ -109,6 +109,7 @@ void UiApp::drawStrategySelector() {
         switch (s) {
             case ActiveStrategy::Classic: return "Classic (Python port)";
             case ActiveStrategy::VolAdaptive: return "Vol-Adaptive";
+            case ActiveStrategy::Original: return "Original";
             default: return "Current";
         }
     };
@@ -117,6 +118,10 @@ void UiApp::drawStrategySelector() {
         bool currentSelected = active_strategy_ == ActiveStrategy::Current;
         if (ImGui::Selectable("Current", currentSelected)) active_strategy_ = ActiveStrategy::Current;
         if (currentSelected) ImGui::SetItemDefaultFocus();
+
+        bool originalSelected = active_strategy_ == ActiveStrategy::Original;
+        if (ImGui::Selectable("Original", originalSelected)) active_strategy_ = ActiveStrategy::Original;
+        if (originalSelected) ImGui::SetItemDefaultFocus();
 
         if (classic_bot_) {
             bool classicSelected = active_strategy_ == ActiveStrategy::Classic;
@@ -138,8 +143,10 @@ void UiApp::drawStrategySelector() {
                "stop-loss. \"Vol-Adaptive\" scales buy/sell targets to each "
                "symbol's own recent volatility instead of a fixed buffer %, and "
                "refuses to buy unless the implied spread clears a minimum "
-               "profit threshold. Switching does not affect open positions/"
-               "orders from any of the three bots.");
+               "profit threshold. \"Original\" mirrors the Current/Paper "
+               "strategy through whichever broker is active, including Alpaca. "
+               "Switching does not affect open positions or orders; it "
+               "only changes which strategy acts going forward.");
 }
 
 void UiApp::pollRemoteBrokerInBackground() {
@@ -229,48 +236,58 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
     std::thread([this, symbol, full]() {
         Quote q;
         bool gotQuote = false;
-        try {
-            q = market_.quote(symbol, "1d", full ? "1m" : "5m", full);
-            gotQuote = true;
-        } catch (...) {
-            // Yahoo failed (rate-limited, network issue, etc.) -- if
-            // the active broker is Alpaca, fall back to ITS quote
-            // endpoint instead of leaving this symbol with no live
-            // price at all. Alpaca's quote is just a last-trade price
-            // (no history/volume/bid-ask), so this is a real but
-            // thinner substitute: has_quote still becomes true and
-            // the bot can evaluate/trade normally, just without the
-            // richer Yahoo-only fields (history chart backfill, etc.)
-            // until Yahoo recovers.
-            auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
-            if (alpaca && alpaca->isReady()) {
-                try {
-                    double px = alpaca->fetchQuote(symbol);
-                    if (px > 0) {
-                        q = Quote{};
-                        q.symbol = symbol;
-                        q.price = px;
-                        q.source = DataSource::Live;
-                        // fetched_at MUST be set -- MarketCache::updateAnchor()
-                        // uses this as the anchor's freshness clock
-                        // (anchor_fetched_at = q.fetched_at). Left at
-                        // its default 0.0, isStale() computes an
-                        // effectively infinite age and permanently
-                        // refuses new entries, which is exactly what
-                        // silently broke this fallback the first time:
-                        // quotes "worked" (has_quote/last_prices_ got
-                        // populated, so a live price was visible) but
-                        // the bot treated the data as stale forever
-                        // and never bought anything.
-                        q.fetched_at = std::chrono::duration<double>(
-                            std::chrono::system_clock::now().time_since_epoch()).count();
-                        gotQuote = true;
-                    }
-                } catch (...) {
-                    // Both providers failed -- symbol stays without a
-                    // live price this cycle, same as before this
-                    // fallback existed.
-                }
+        auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
+
+        auto fetchAlpacaQuote = [&]() -> bool {
+            if (!alpaca || !alpaca->isReady()) return false;
+            try {
+                Quote aq = alpaca->fetchMarketQuote(symbol);
+                if (aq.price <= 0) return false;
+                if (!gotQuote) q = Quote{};
+                q.symbol = symbol;
+                q.price = aq.price;
+                q.bid = aq.bid;
+                q.ask = aq.ask;
+                q.bid_size = aq.bid_size;
+                q.ask_size = aq.ask_size;
+                q.has_bid_ask = aq.has_bid_ask;
+                q.change = 0.0;
+                q.pct = 0.0;
+                q.previous_close = 0.0;
+                q.source = DataSource::Live;
+                q.fetched_at = aq.fetched_at;
+                gotQuote = true;
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
+
+        // For a remote broker, prefer that broker's own last-trade feed.
+        // A Yahoo quote and Alpaca's executable market can differ enough
+        // around a cap crossing to create a false instant-buy trigger.
+        // On an initial/full request, keep Yahoo's history for the chart,
+        // but replace its price with Alpaca's price when available.
+        if (full) {
+            try {
+                q = market_.quote(symbol, "1d", "1m", true);
+                gotQuote = true;
+            } catch (...) {
+                // Alpaca can still provide a price-only quote below.
+            }
+            fetchAlpacaQuote();
+        } else {
+            fetchAlpacaQuote();
+        }
+
+        if (!gotQuote) {
+            try {
+                q = market_.quote(symbol, "1d", full ? "1m" : "5m", full);
+                gotQuote = true;
+            } catch (...) {
+                // Yahoo failed (rate-limited, network issue, etc.). If
+                // Alpaca was not already tried, there is no live quote
+                // for this cycle; leave the symbol untouched.
             }
         }
         if (gotQuote) {
@@ -319,8 +336,16 @@ void UiApp::tick(double dt) {
         for (auto& [sym, s] : symbols_) {
             if (!s.has_quote) continue;
             double px = s.ticker.tick();
-            last_prices_[sym] = px;
-            market_cache_.updateCurrentPrice(sym, px, DataSource::Simulated);
+            double displayed_price = px;
+            if (activeBrokerIsRemote()) {
+                // Keep the chart ticker simulated, but never label its
+                // synthetic value as the executable live price.
+                market_cache_.anchorPrice(sym, displayed_price);
+            }
+            last_prices_[sym] = displayed_price;
+            market_cache_.updateCurrentPrice(
+                sym, displayed_price,
+                activeBrokerIsRemote() ? DataSource::Live : DataSource::Simulated);
             s.prices.push_back(px);
             s.price_timestamps.push_back(std::chrono::duration<double>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
@@ -359,26 +384,52 @@ void UiApp::tick(double dt) {
         // dropdown has selected. Switching strategies does not touch
         // any bot's existing open orders/positions; it only changes
         // which one keeps acting going forward.
-        if (active_strategy_ == ActiveStrategy::Classic && classic_bot_) {
+        if (active_strategy_ == ActiveStrategy::Original) {
+            bot_.maybeDiscover();
+            for (auto& [sym, s] : symbols_) {
+                auto it = last_prices_.find(sym);
+                if (it == last_prices_.end()) continue;
+                double evaluation_price = it->second;
+                if (activeBrokerIsRemote()) {
+                    if (!market_cache_.isTradable(sym)) continue; // fresh-anchor gate only -- do NOT overwrite evaluation_price with the stale anchor quote; the live/current price is what the bot must act on
+                }
+                bot_.evaluate(sym, evaluation_price);
+            }
+        } else if (active_strategy_ == ActiveStrategy::Classic && classic_bot_) {
             classic_bot_->maybeDiscover();
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
-                classic_bot_->evaluate(sym, it->second);
+                double evaluation_price = it->second;
+                if (activeBrokerIsRemote()) {
+                    // LiveTicker is intentionally synthetic between quote
+                    // polls. It is fine for the chart, but a synthetic
+                    // dip must never trigger a real Alpaca order.
+                    if (!market_cache_.isTradable(sym)) continue; // fresh-anchor gate only -- do NOT overwrite evaluation_price with the stale anchor quote; the live/current price is what the bot must act on
+                }
+                classic_bot_->evaluate(sym, evaluation_price);
             }
         } else if (active_strategy_ == ActiveStrategy::VolAdaptive && vol_bot_) {
             vol_bot_->maybeDiscover();
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
-                vol_bot_->evaluate(sym, it->second);
+                double evaluation_price = it->second;
+                if (activeBrokerIsRemote()) {
+                    if (!market_cache_.isTradable(sym)) continue; // fresh-anchor gate only -- do NOT overwrite evaluation_price with the stale anchor quote; the live/current price is what the bot must act on
+                }
+                vol_bot_->evaluate(sym, evaluation_price);
             }
         } else {
             bot_.maybeDiscover();
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
-                bot_.evaluate(sym, it->second);
+                double evaluation_price = it->second;
+                if (activeBrokerIsRemote()) {
+                    if (!market_cache_.isTradable(sym)) continue; // fresh-anchor gate only -- do NOT overwrite evaluation_price with the stale anchor quote; the live/current price is what the bot must act on
+                }
+                bot_.evaluate(sym, evaluation_price);
             }
         }
         // Same remote-vs-local split as the live_tick_accum_ block

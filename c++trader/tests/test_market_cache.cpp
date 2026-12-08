@@ -31,6 +31,16 @@ TEST(fresh_anchor_is_tradable) {
     ASSERT_TRUE(cache.isTradable("AAPL"));
 }
 
+TEST(anchor_price_returns_real_quote_not_simulated_display_price) {
+    MarketCache cache(90.0);
+    cache.updateAnchor("RBLX", liveQuoteAt("RBLX", 64.53, nowTs()));
+    cache.updateCurrentPrice("RBLX", 64.4967, DataSource::Simulated);
+
+    double price = 0.0;
+    ASSERT_TRUE(cache.anchorPrice("RBLX", price));
+    ASSERT_NEAR(price, 64.53, 0.0001);
+}
+
 TEST(old_anchor_is_stale_and_not_tradable) {
     MarketCache cache(5.0); // 5s max anchor age
     cache.updateAnchor("AAPL", liveQuoteAt("AAPL", 100.0, nowTs() - 60.0));
