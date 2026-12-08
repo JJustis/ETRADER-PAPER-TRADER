@@ -171,6 +171,18 @@ void UiApp::pollRemoteBrokerInBackground() {
                 if (!body.empty()) alpaca->applyOrderUpdates(sym, body);
             });
         }
+        // Reconcile the local position mirror against Alpaca's real
+        // /positions on the same cadence -- see AlpacaBroker.h's
+        // applyPositionUpdates() comment for why this matters: without
+        // it, a missed/partially-raced fill permanently desyncs the
+        // local share count from reality, which can silently stop
+        // profit-lock/panic/TP from ever firing on a real, profitable
+        // position (evaluate()'s `pos.shares > 0` branch never runs if
+        // the stale local mirror thinks the position is flat).
+        std::string posBody = alpaca->fetchPositionsJson();
+        postToMainThread([this, alpaca, posBody]() {
+            if (!posBody.empty()) alpaca->applyPositionUpdates(posBody);
+        });
         postToMainThread([this]() { broker_poll_in_flight_ = false; });
     }).detach();
 }
@@ -382,6 +394,12 @@ void UiApp::tick(double dt) {
     if (quote_poll_accum_ >= 15.0) {
         quote_poll_accum_ = 0;
         for (auto& [sym, s] : symbols_) requestQuote(sym, false);
+    }
+
+    equity_sample_accum_ += dt;
+    if (equity_sample_accum_ >= 30.0) {
+        equity_sample_accum_ = 0;
+        sampleEquity();
     }
 
     bot_tick_accum_ += dt;
@@ -909,6 +927,10 @@ void UiApp::drawDashboard() {
                unreal, a.total_bought, a.total_sold);
     ImGui::Separator();
 
+    ImGui::Text("Profit Timeline");
+    drawEquityChart(160.0f);
+    ImGui::Separator();
+
     ImGui::Text("Open Orders");
     if (ImGui::BeginTable("orders", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("Symbol"); ImGui::TableSetupColumn("Side");
@@ -920,7 +942,8 @@ void UiApp::drawDashboard() {
             if (o.status != "OPEN" && o.status != "PENDING_PARENT") continue;
             ImGui::TableNextRow();
             ImGui::TableNextColumn(); ImGui::TextUnformatted(o.symbol.c_str());
-            ImGui::TableNextColumn(); ImGui::TextUnformatted(o.side.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextColored(o.side == "BUY" ? Theme::Down : Theme::Up, "%s", o.side.c_str());
             ImGui::TableNextColumn(); ImGui::Text("%d", o.shares);
             ImGui::TableNextColumn();
             if (o.limit_price > 0.0) ImGui::Text("%.2f", o.limit_price);
@@ -1272,6 +1295,83 @@ void UiApp::drawPriceChart(const SymbolState& s, float height) {
             }
         }
     }
+}
+
+void UiApp::sampleEquity() {
+    const Account& a = broker_->acct();
+    std::map<std::string, double> prices;
+    for (auto& [sym, pos] : a.positions) {
+        if (pos.shares == 0) continue;
+        auto it = last_prices_.find(sym);
+        prices[sym] = it != last_prices_.end() ? it->second : pos.avg_price;
+    }
+    EquitySamplePoint sample;
+    sample.ts = std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    sample.equity = broker_->equity(prices);
+    sample.realized_pnl = a.realized_pnl;
+    equity_history_.push_back(sample);
+    // One sample every 30s caps out at ~2,880/day -- keep a rolling
+    // 30-day window (same order of magnitude as the price chart's own
+    // 600-sample cap) rather than growing the save file unboundedly.
+    while (equity_history_.size() > 86400) equity_history_.pop_front();
+}
+
+void UiApp::drawEquityChart(float height) {
+    ImVec2 avail = ImGui::GetContentRegionAvail();
+    ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImVec2 size(avail.x, height);
+    ImGui::InvisibleButton("equity_chart_canvas", size);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y),
+                      IM_COL32(27, 31, 42, 255));
+
+    if (equity_history_.size() < 2) {
+        dl->AddText(ImVec2(origin.x + 10, origin.y + size.y / 2 - 8),
+                   IM_COL32(139, 147, 167, 255),
+                   "Gathering equity history (samples every 30s)...");
+        return;
+    }
+
+    double eqLo = equity_history_[0].equity, eqHi = equity_history_[0].equity;
+    double pnlLo = equity_history_[0].realized_pnl, pnlHi = equity_history_[0].realized_pnl;
+    for (auto& s : equity_history_) {
+        eqLo = std::min(eqLo, s.equity); eqHi = std::max(eqHi, s.equity);
+        pnlLo = std::min(pnlLo, s.realized_pnl); pnlHi = std::max(pnlHi, s.realized_pnl);
+    }
+    if (eqHi - eqLo < 1e-6) { eqLo -= 1.0; eqHi += 1.0; }
+    if (pnlHi - pnlLo < 1e-6) { pnlLo -= 1.0; pnlHi += 1.0; }
+
+    size_t n = equity_history_.size();
+    auto mapX = [&](size_t i) -> float {
+        return origin.x + (float)i / (float)(n - 1) * size.x;
+    };
+    auto mapY = [&](double v, double lo, double hi) -> float {
+        return origin.y + size.y - (float)((v - lo) / (hi - lo)) * size.y;
+    };
+
+    // Equity curve (blue) on its own scale, realized P&L (amber) on its
+    // own independent scale -- the two are different units of "how
+    // much has this account made," so sharing one axis would squash
+    // whichever has the smaller range.
+    for (size_t i = 1; i < n; ++i) {
+        ImVec2 p0(mapX(i - 1), mapY(equity_history_[i - 1].equity, eqLo, eqHi));
+        ImVec2 p1(mapX(i), mapY(equity_history_[i].equity, eqLo, eqHi));
+        dl->AddLine(p0, p1, IM_COL32(79, 140, 255, 255), 1.8f);
+    }
+    for (size_t i = 1; i < n; ++i) {
+        ImVec2 p0(mapX(i - 1), mapY(equity_history_[i - 1].realized_pnl, pnlLo, pnlHi));
+        ImVec2 p1(mapX(i), mapY(equity_history_[i].realized_pnl, pnlLo, pnlHi));
+        dl->AddLine(p0, p1, IM_COL32(255, 176, 59, 255), 1.8f);
+    }
+
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "Equity: $%.2f -> $%.2f",
+                 equity_history_.front().equity, equity_history_.back().equity);
+    dl->AddText(ImVec2(origin.x + 8, origin.y + 6), IM_COL32(79, 140, 255, 255), buf);
+    std::snprintf(buf, sizeof(buf), "Realized P&L: $%.2f -> $%.2f",
+                 equity_history_.front().realized_pnl, equity_history_.back().realized_pnl);
+    dl->AddText(ImVec2(origin.x + 8, origin.y + 22), IM_COL32(255, 176, 59, 255), buf);
 }
 
 void UiApp::drawHistoryChart(const std::vector<Bar>& bars, const char* label, float height) {

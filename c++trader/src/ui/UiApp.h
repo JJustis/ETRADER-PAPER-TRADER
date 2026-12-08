@@ -6,6 +6,7 @@
 #include "autotrader_bot.h"
 #include "strategies/ClassicSwingBot.h"
 #include "strategies/VolAdaptiveBot.h"
+#include "core/EquitySamplePoint.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -105,6 +106,13 @@ public:
     // called once per frame (frame time used as the tick delta).
     void tick(double dt);
 
+    // Exposed so main.cpp's PersistenceStore round-trip can save/
+    // restore the Dashboard's profit timeline across restarts (there
+    // have been many restarts during active debugging, and the chart
+    // should survive them like everything else persisted).
+    const std::deque<EquitySamplePoint>& equityHistory() const { return equity_history_; }
+    void restoreEquityHistory(const std::deque<EquitySamplePoint>& samples) { equity_history_ = samples; }
+
 private:
     BrokerInterface* broker_;
     MarketData& market_;
@@ -120,6 +128,10 @@ private:
 
     double live_tick_accum_ = 0, bot_tick_accum_ = 0, quote_poll_accum_ = 0;
     double broker_poll_accum_ = 0;
+    double equity_sample_accum_ = 0;
+    std::deque<EquitySamplePoint> equity_history_;
+    void sampleEquity();
+    void drawEquityChart(float height);
     bool broker_poll_in_flight_ = false;
 
     struct RegisteredBroker {

@@ -2,6 +2,8 @@
 #include "../brokers/PaperBroker.h"
 #include "../autotrader_bot.h"
 #include "ManualOverride.h"
+#include "EquitySamplePoint.h"
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -27,9 +29,14 @@ public:
     // were open (or the caller doesn't track them), not an error.
     // overrides is optional (nullptr = don't save manual overrides,
     // for callers/tests that don't use that feature).
+    // equity_history is optional (nullptr = don't save it) -- the
+    // Dashboard's profit timeline chart's full history, so it survives
+    // restarts instead of resetting to "gathering history..." every
+    // time the app is relaunched.
     void save(const PaperBroker& broker, const AutoTraderBot& bot,
              const std::vector<std::string>& open_symbols = {},
-             const ManualOverride* overrides = nullptr) const;
+             const ManualOverride* overrides = nullptr,
+             const std::deque<EquitySamplePoint>* equity_history = nullptr) const;
 
     // Returns false (no-op) if the file doesn't exist yet — a fresh
     // install/first launch, not an error. Throws std::runtime_error on
@@ -41,7 +48,8 @@ public:
     // provided, is populated with every saved manual override.
     bool load(PaperBroker& broker, AutoTraderBot& bot,
              std::vector<std::string>* out_open_symbols = nullptr,
-             ManualOverride* out_overrides = nullptr) const;
+             ManualOverride* out_overrides = nullptr,
+             std::deque<EquitySamplePoint>* out_equity_history = nullptr) const;
 
     static std::string defaultPath();
 

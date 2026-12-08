@@ -100,7 +100,8 @@ PersistenceStore::PersistenceStore(std::string path) : path_(std::move(path)) {}
 
 void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
                             const std::vector<std::string>& open_symbols,
-                            const ManualOverride* overrides) const {
+                            const ManualOverride* overrides,
+                            const std::deque<EquitySamplePoint>* equity_history) const {
     json j;
     j["version"] = 1;
 
@@ -122,6 +123,14 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
             overridesJson[symbol] = e;
         }
         j["manual_overrides"] = overridesJson;
+    }
+
+    if (equity_history) {
+        json pointsJson = json::array();
+        for (auto& p : *equity_history) {
+            pointsJson.push_back({{"ts", p.ts}, {"equity", p.equity}, {"realized_pnl", p.realized_pnl}});
+        }
+        j["equity_history"] = pointsJson;
     }
 
     j["bot"] = {
@@ -165,7 +174,8 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
 
 bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot,
                             std::vector<std::string>* out_open_symbols,
-                            ManualOverride* out_overrides) const {
+                            ManualOverride* out_overrides,
+                            std::deque<EquitySamplePoint>* out_equity_history) const {
     std::ifstream in(path_);
     if (!in) return false; // no save file yet -- not an error
 
@@ -194,6 +204,15 @@ bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot,
             if (ej.contains("sell_price")) entry.sell_price = ej["sell_price"].get<double>();
             entry.dollars = ej.value("dollars", 0.0);
             out_overrides->set(symbol, entry);
+        }
+    }
+    if (out_equity_history && j.contains("equity_history")) {
+        for (auto& pj : j["equity_history"]) {
+            EquitySamplePoint p;
+            p.ts = pj.value("ts", 0.0);
+            p.equity = pj.value("equity", 0.0);
+            p.realized_pnl = pj.value("realized_pnl", 0.0);
+            out_equity_history->push_back(p);
         }
     }
 

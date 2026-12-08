@@ -101,6 +101,24 @@ public:
     // state (the main/UI thread in UiApp's usage).
     bool applyOrderUpdates(const std::string& symbol, const std::string& ordersJsonBody);
 
+    // Reconciles the local Position mirror against Alpaca's real
+    // /positions endpoint. Position tracking is otherwise built up
+    // purely from locally-known order fills (applyOrderUpdates()) with
+    // no ongoing resync, so any missed/partial fill during a
+    // cancel-race (confirmed live: a SHOP sell landed as
+    // partially_filled right as our own code was cancelling/replacing
+    // it) permanently drifts the local share count away from reality
+    // until the next full app restart (loadAccount() is the only other
+    // place positions get set). That drift is also how a profit-lock
+    // check can silently never fire on a real, profitable position --
+    // if the local mirror thinks shares == 0, evaluate()'s
+    // `pos.shares > 0` branch (where profit-lock/panic/TP all live)
+    // never even runs. Same network/mutation split as
+    // fetchOrdersJson()/applyOrderUpdates() for the same off-main-
+    // thread reason.
+    std::string fetchPositionsJson();
+    bool applyPositionUpdates(const std::string& positionsJsonBody);
+
     int panicClose(const std::map<std::string, double>& prices,
                    bool cancel_first = true) override;
 

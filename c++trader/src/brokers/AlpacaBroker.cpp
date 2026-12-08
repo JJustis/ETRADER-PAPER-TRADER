@@ -205,10 +205,32 @@ Position& AlpacaBroker::position(const std::string& symbol) {
 Order& AlpacaBroker::submitLimit(const std::string& symbol, const std::string& side,
                                  int shares, double limit_price,
                                  const std::string& parent_id,
-                                 const std::string& note, bool /*allow_short*/) {
+                                 const std::string& note, bool allow_short) {
     if (!account_loaded_) throw std::invalid_argument("AlpacaBroker: call loadAccount() first");
     if (shares <= 0) throw std::invalid_argument("Shares must be greater than zero.");
     if (limit_price <= 0) throw std::invalid_argument("Limit price must be greater than zero.");
+
+    // allow_short was accepted but ignored -- a SELL for more shares
+    // than actually held just got submitted to Alpaca verbatim, which
+    // silently opens a short (Alpaca's paper API doesn't reject this on
+    // its own). Confirmed live: a stale/drifted local position count
+    // let several SELLs oversell into real short positions (AR, DIS,
+    // JNJ, OKTA, OLLI) that then sat completely unmanaged, since every
+    // exit check in evaluate() is gated on `pos.shares > 0` -- none of
+    // the strategies can see or close a short at all. None of this
+    // app's strategies are designed to hold shorts, so this is a hard
+    // clamp rather than a soft warning.
+    if (side == "SELL" && !allow_short) {
+        std::lock_guard<std::mutex> lk(mu_);
+        int held = accounts_[current_].positions[symbol].shares;
+        if (shares > held) {
+            if (held <= 0) {
+                throw std::invalid_argument(
+                    "Refusing SELL " + symbol + ": no shares held (would open a short)");
+            }
+            shares = held; // clamp instead of rejecting outright -- still get out of what's actually held
+        }
+    }
 
     // Insert a placeholder synchronously (fast, no network) so the
     // caller gets an immediate Order& the same way every other
@@ -510,6 +532,57 @@ bool AlpacaBroker::applyOrderUpdates(const std::string& symbol, const std::strin
                 a.total_fills += 1;
             }
             local->status = mappedStatus;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+std::string AlpacaBroker::fetchPositionsJson() {
+    if (!account_loaded_) return "";
+    try {
+        return authedRequest("GET", trading_base_url_ + "/positions");
+    } catch (...) {
+        return ""; // transient network/API failure -- retry next poll
+    }
+}
+
+bool AlpacaBroker::applyPositionUpdates(const std::string& positionsJsonBody) {
+    json arr;
+    try {
+        arr = json::parse(positionsJsonBody);
+    } catch (...) {
+        return false;
+    }
+    if (!arr.is_array()) return false;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    Account& a = accounts_[current_];
+
+    std::map<std::string, Position> remotePositions;
+    for (auto& p : arr) {
+        Position pos;
+        pos.shares = static_cast<int>(std::stod(p.value("qty", "0")));
+        pos.avg_price = std::stod(p.value("avg_entry_price", "0"));
+        remotePositions[p.value("symbol", "")] = pos;
+    }
+
+    bool changed = false;
+    for (auto& [sym, remotePos] : remotePositions) {
+        Position& local = a.positions[sym];
+        if (local.shares != remotePos.shares ||
+            std::abs(local.avg_price - remotePos.avg_price) > 0.0001) {
+            local = remotePos;
+            changed = true;
+        }
+    }
+    // A symbol with a local position but no corresponding remote entry
+    // has been fully closed on Alpaca's side (e.g. the fill that
+    // zeroed it raced past applyOrderUpdates() entirely).
+    for (auto& [sym, local] : a.positions) {
+        if (local.shares != 0 && !remotePositions.count(sym)) {
+            local.shares = 0;
+            local.avg_price = 0;
             changed = true;
         }
     }

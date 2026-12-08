@@ -145,8 +145,10 @@ int main() {
     PersistenceStore store;
     bool restored = false;
     std::vector<std::string> savedOpenSymbols;
+    std::deque<EquitySamplePoint> savedEquityHistory;
     try {
-        restored = store.load(broker, bot, &savedOpenSymbols, &app.manualOverrides());
+        restored = store.load(broker, bot, &savedOpenSymbols, &app.manualOverrides(), &savedEquityHistory);
+        app.restoreEquityHistory(savedEquityHistory);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "PersistenceStore::load failed: %s\n", e.what());
     }
@@ -224,7 +226,7 @@ int main() {
         saveAccum += dt;
         if (saveAccum >= 30.0) {
             saveAccum = 0.0;
-            try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides()); }
+            try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides(), &app.equityHistory()); }
             catch (const std::exception& e) {
                 std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
             }
@@ -247,7 +249,7 @@ int main() {
         glfwSwapBuffers(window);
     }
 
-    try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides()); }
+    try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides(), &app.equityHistory()); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
     }
