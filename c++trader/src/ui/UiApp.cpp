@@ -337,11 +337,18 @@ void UiApp::tick(double dt) {
             if (!s.has_quote) continue;
             double px = s.ticker.tick();
             double displayed_price = px;
-            if (activeBrokerIsRemote()) {
-                // Keep the chart ticker simulated, but never label its
-                // synthetic value as the executable live price.
-                market_cache_.anchorPrice(sym, displayed_price);
-            }
+            // s.ticker is already re-anchored to the last real quote on
+            // every poll (see requestQuote()'s setAnchor() call) and
+            // smoothly simulates between polls from there -- it does NOT
+            // need to be overwritten with MarketCache's anchor here.
+            // anchorPrice() returns the raw last-polled quote price
+            // verbatim (flat until the next ~15s poll), which is a much
+            // less current number than the ticker's own continuously
+            // updated value and made the UI/bot see a stale price far
+            // behind the real market (e.g. RBLX showing $64.50 "live"
+            // while the real ask was $65.46) -- exactly the kind of gap
+            // that silently prevented resting limit orders from ever
+            // actually crossing the real market and filling.
             last_prices_[sym] = displayed_price;
             market_cache_.updateCurrentPrice(
                 sym, displayed_price,
@@ -512,23 +519,71 @@ void UiApp::draw() {
     }
     ImGui::Separator();
 
-    if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_Reorderable)) {
-        if (ImGui::BeginTabItem("Dashboard")) {
-            drawDashboard();
-            ImGui::EndTabItem();
+    // Plain ImGui tab bars don't wrap -- past ~10-12 symbols the native
+    // tab strip just scrolls sideways behind tiny arrow buttons, making
+    // most open tickers neither visible nor clickable. A manually
+    // wrapped row of toggle buttons (SameLine() + width check) grows
+    // into as many rows as needed instead, so all open symbols (up to
+    // ~20 and beyond) stay on-screen and clickable at once.
+    {
+        float avail = ImGui::GetContentRegionAvail().x;
+        float used = 0.0f;
+        auto wrapButton = [&](const char* label, bool selected) -> bool {
+            ImVec2 sz = ImGui::CalcTextSize(label);
+            float w = sz.x + ImGui::GetStyle().FramePadding.x * 2.0f;
+            if (used > 0.0f && used + w > avail) {
+                used = 0.0f;
+            } else if (used > 0.0f) {
+                ImGui::SameLine();
+            }
+            used += w + ImGui::GetStyle().ItemSpacing.x;
+            if (selected) {
+                ImGui::PushStyleColor(ImGuiCol_Button, Theme::AccentAlt);
+            }
+            bool clicked = ImGui::Button(label);
+            if (selected) ImGui::PopStyleColor();
+            return clicked;
+        };
+
+        if (wrapButton("Dashboard", show_dashboard_)) {
+            show_dashboard_ = true;
         }
+        std::string toErase;
         for (auto& [sym, s] : symbols_) {
-            bool open = true;
-            if (ImGui::BeginTabItem(sym.c_str(), &open)) {
-                drawSymbolTab(s);
-                ImGui::EndTabItem();
+            ImGui::PushID(sym.c_str());
+            bool selected = !show_dashboard_ && selected_symbol_ == sym;
+            if (wrapButton(sym.c_str(), selected)) {
+                show_dashboard_ = false;
+                selected_symbol_ = sym;
             }
-            if (!open) {
-                // defer actual erase to avoid invalidating map iterator mid-loop
-                postToMainThread([this, sym]() { symbols_.erase(sym); });
+            ImGui::SameLine(0, 2);
+            if (ImGui::SmallButton("x")) {
+                toErase = sym;
+                used += ImGui::CalcTextSize("x").x;
+            } else {
+                used += ImGui::CalcTextSize("x").x + ImGui::GetStyle().ItemSpacing.x * 2;
             }
+            ImGui::PopID();
         }
-        ImGui::EndTabBar();
+        if (!toErase.empty()) {
+            std::string sym = toErase;
+            postToMainThread([this, sym]() {
+                symbols_.erase(sym);
+                if (selected_symbol_ == sym) show_dashboard_ = true;
+            });
+        }
+    }
+    ImGui::Separator();
+
+    if (show_dashboard_) {
+        drawDashboard();
+    } else {
+        auto it = symbols_.find(selected_symbol_);
+        if (it != symbols_.end()) {
+            drawSymbolTab(it->second);
+        } else {
+            show_dashboard_ = true;
+        }
     }
 
     ImGui::End();
@@ -867,7 +922,9 @@ void UiApp::drawDashboard() {
             ImGui::TableNextColumn(); ImGui::TextUnformatted(o.symbol.c_str());
             ImGui::TableNextColumn(); ImGui::TextUnformatted(o.side.c_str());
             ImGui::TableNextColumn(); ImGui::Text("%d", o.shares);
-            ImGui::TableNextColumn(); ImGui::Text("%.2f", o.limit_price);
+            ImGui::TableNextColumn();
+            if (o.limit_price > 0.0) ImGui::Text("%.2f", o.limit_price);
+            else ImGui::TextDisabled("MKT"); // true market order (e.g. forced exit) -- 0.00 would misread as a broken cap
             ImGui::TableNextColumn();
             auto it = last_prices_.find(o.symbol);
             ImGui::Text("%.2f", it != last_prices_.end() ? it->second : 0.0);
@@ -917,9 +974,34 @@ void UiApp::drawDashboard() {
                     // submitLimit() for brokers without a market-order
                     // method (PaperBroker, BacktestBroker).
                     try {
-                        broker_->cancelAutobotOrders(sym);
+                        // Don't cancel-then-resubmit if a sell is already
+                        // resting (bot's own forced exit, or an earlier
+                        // click of this same menu item) -- Alpaca's cancel
+                        // and the brand-new order can race, landing the new
+                        // order while the share is still momentarily
+                        // reserved by the one just cancelled (qty_available
+                        // briefly 0), so the new "market" order gets
+                        // accepted but never actually fills. Clicking this
+                        // repeatedly because nothing seemed to happen was
+                        // itself the cause -- each click destroyed the
+                        // previous (perfectly valid, already pending) order
+                        // and raced in a new one that hit the same wall.
+                        bool alreadyPending = false;
+                        for (auto& o : broker_->acct().orders) {
+                            if (o.symbol == sym && o.side == "SELL" &&
+                                (o.status == "OPEN" || o.status == "SUBMITTING") &&
+                                (o.note.rfind("autobot", 0) == 0 ||
+                                 o.note.rfind("manual sell now", 0) == 0)) {
+                                alreadyPending = true;
+                                break;
+                            }
+                        }
                         auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
-                        if (alpaca) {
+                        if (alreadyPending) {
+                            bot_.log.push_front("MANUAL SELL " + sym +
+                                               ": already have a resting sell order -- "
+                                               "waiting for it to fill instead of replacing it");
+                        } else if (alpaca) {
                             alpaca->submitMarketSell(sym, pos.shares, "manual sell now");
                             bot_.log.push_front("MANUAL SELL (market) " +
                                                std::to_string(pos.shares) + " " + sym);
@@ -983,8 +1065,23 @@ void UiApp::drawDashboard() {
                     break;
                 }
             }
-            if (sellOrder) ImGui::Text("%.2f", sellOrder->limit_price);
-            else ImGui::TextDisabled("-");
+            if (sellOrder && sellOrder->limit_price > 0.0) {
+                ImGui::Text("%.2f", sellOrder->limit_price);
+            } else if (sellOrder) {
+                ImGui::TextDisabled("MKT"); // forced market exit -- no fixed cap by design
+            } else {
+                // No resting SELL order yet -- show what the bot is
+                // actually computing as its exit target right now (the
+                // 5-min swing high, same statistic sellHigh() uses),
+                // not just a bare "-", so the target is visibly live
+                // and calculating rather than looking blank/inert.
+                auto snap = bot_.snapshot(sym);
+                if (snap.has_swing && snap.swing_high > pos.avg_price) {
+                    ImGui::TextColored(Theme::AccentAlt, "%.2f*", snap.swing_high);
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+            }
 
             ImGui::TableNextColumn();
             double u = (last - pos.avg_price) * pos.shares;

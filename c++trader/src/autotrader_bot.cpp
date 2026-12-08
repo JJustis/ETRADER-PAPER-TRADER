@@ -964,6 +964,24 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         }
     }
 
+    // A forced market sell (panic/TP/trend-reversal exit, placed by
+    // sellAll()) is strictly more urgent than any normal sell-side
+    // decision and is intentionally invisible to standingAutobotOrder()
+    // (market orders have limit_price == 0). Without this check,
+    // sellHigh()/consumeDecision() below saw "no standing SELL order"
+    // and stacked a competing LIMIT sell on top of it every tick, and
+    // each side's own cancel/replace guard kept clobbering the other's
+    // order -- confirmed live against Alpaca's order history for VEEA:
+    // dozens of alternating limit/market cancel-replace cycles within
+    // seconds, with neither ever surviving long enough to fill.
+    for (auto& o : broker_->acct().orders) {
+        if (o.symbol == symbol && o.side == "SELL" &&
+            (o.status == "OPEN" || o.status == "SUBMITTING") &&
+            o.note.find("forced market sell") != std::string::npos) {
+            return;
+        }
+    }
+
     // Instant buy on dip: scoped to symbols that already have an open
     // BUY order resting (not a new-entry trigger) -- the moment live
     // price confirms the dip has reached that order's limit, convert
