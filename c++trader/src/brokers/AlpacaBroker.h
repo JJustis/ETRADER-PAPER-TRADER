@@ -190,8 +190,44 @@ private:
     // responds. Every public method takes this lock.
     mutable std::mutex mu_;
 
+    // A timer-based debounce (checking "did we just sell this symbol
+    // N seconds ago") was tried here first and wasn't a hard guarantee
+    // -- confirmed live: DIS was oversold again 21 seconds after its
+    // first sell, past the original 10s window, because the position-
+    // reconciliation poll still hadn't caught up. Replaced with
+    // fetchRealHeldShares(), which asks Alpaca directly instead of
+    // trusting any local timer or mirror.
+    //
+    // BUY side still uses a timer debounce below -- confirmed live:
+    // IBM bought 35 shares
+    // twice 12 seconds apart (70 total) moments after an app restart,
+    // then immediately sold all 70 as a single profit-lock/panic exit.
+    // A filled BUY frees up cash and opens/grows a position just as
+    // asynchronously as a SELL frees up shares, and every caller's own
+    // "do I already have a standing buy order" check has the exact
+    // same blind spot once that order flips from OPEN/SUBMITTING to
+    // FILLED before the local mirror's cash/position fields catch up.
+    std::map<std::string, double> last_buy_ts_;
+    static constexpr double kBuyDebounceSec = 10.0;
+
     std::string authedRequest(const std::string& method, const std::string& url,
                               const std::string& body = "");
+
+    // Queries Alpaca's real per-symbol position directly (one
+    // synchronous HTTP call) rather than trusting the local mirror,
+    // which can lag a real fill by a full background-poll cycle (5s)
+    // or more if that cycle is itself running slow/backed up (many
+    // open tickers queue many sequential per-symbol order-status
+    // requests on the same background thread). A timer-based debounce
+    // alone wasn't a hard guarantee -- confirmed live: DIS was
+    // oversold again 21 seconds after its first sell, well past the
+    // original 10s debounce window, because the position poll still
+    // hadn't caught up by then. Returns 0 (not an error) if the symbol
+    // has no position or the position endpoint 404s. Called from
+    // submitLimit()/submitMarket() for every SELL, so it adds one
+    // extra network round-trip (~100-300ms) to every sell order --
+    // worth it since getting this wrong opens a real, unmanaged short.
+    int fetchRealHeldShares(const std::string& symbol);
 
     // Fire-and-forget: POSTs the order and, on success, updates the
     // existing placeholder Order (matched by its temporary id) in

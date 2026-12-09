@@ -85,6 +85,28 @@ public:
         return holdSignal(symbol);
     }
 
+    // Records a Hold signal purely for the signal-table display,
+    // deliberately bypassing pending_/decide() entirely -- submit()'s
+    // own comment says strategies with nothing to say shouldn't emit a
+    // Hold there (decide() would otherwise run risk-gate/duplicate
+    // checks for a no-op action every tick for every idle symbol). This
+    // is for the opposite case: showing the user WHY a symbol is
+    // currently idle (e.g. "too far from swing low", "cooldown
+    // active") on every open ticker's tab, not just the ones with an
+    // active buy/sell candidate.
+    void submitHoldForDisplay(const std::string& symbol, const std::string& strategy_name,
+                              const std::string& reason) {
+        StrategySignal s;
+        s.strategy_name = strategy_name;
+        s.symbol = symbol;
+        s.action = SignalAction::Hold;
+        s.confidence = 0.0;
+        s.reason = reason;
+        auto& history = last_signals_[symbol];
+        history.push_back(s);
+        if (history.size() > 20) history.erase(history.begin());
+    }
+
     // The raw signals last submitted for a symbol (pre-decision) —
     // what the UI's signal table displays, so the user can see every
     // strategy's opinion, not just the final decision.

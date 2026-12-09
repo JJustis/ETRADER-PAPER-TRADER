@@ -125,20 +125,33 @@ int main() {
             bot.log.push_front(hhmmssForLog() + "  " + msg);
         }
 
-        AlpacaConfig liveCfg = paperCfg;
-        liveCfg.paper = false;
-        alpacaLive = std::make_unique<AlpacaBroker>(liveCfg, 0.0);
-        try {
-            alpacaLive->loadAccount();
-            app.registerBroker("Alpaca LIVE (real money)", *alpacaLive, /*is_remote=*/true);
-        } catch (const std::exception& e) {
-            // Unlike the paper failure above, a live-account load
-            // failure is routine and expected for anyone who only has
-            // paper-trading keys (Alpaca returns 401 for a paper key
-            // used against the live endpoint) -- stderr-only is fine
-            // here, logging it to the UI would just be noise on every
-            // normal launch.
-            std::fprintf(stderr, "Alpaca live account load failed: %s\n", e.what());
+        // Live requires its OWN key pair -- Alpaca issues genuinely
+        // separate credentials per account; a paper key always 401s
+        // against the live endpoint and vice versa, they are not
+        // interchangeable. Only even attempt (let alone register) the
+        // live broker if live_api_key/live_api_secret are actually
+        // present in the credentials file, instead of silently reusing
+        // the paper pair and producing a guaranteed, confusing 401.
+        if (alpacaCreds.hasLiveCredentials()) {
+            AlpacaConfig liveCfg;
+            liveCfg.api_key = alpacaCreds.live_api_key;
+            liveCfg.api_secret = alpacaCreds.live_api_secret;
+            liveCfg.paper = false;
+            alpacaLive = std::make_unique<AlpacaBroker>(liveCfg, 0.0);
+            try {
+                alpacaLive->loadAccount();
+                app.registerBroker("Alpaca LIVE (real money)", *alpacaLive, /*is_remote=*/true);
+            } catch (const std::exception& e) {
+                // A live-account load failure here is a real problem
+                // (unlike the old shared-key version, these are
+                // supposed to be valid live credentials) -- logged to
+                // the UI, not just stderr, same as the paper failure
+                // above.
+                std::string msg = std::string("Alpaca LIVE failed to load: ") + e.what() +
+                    " \xE2\x80\x94 not available in the Broker dropdown this session.";
+                std::fprintf(stderr, "%s\n", msg.c_str());
+                bot.log.push_front(hhmmssForLog() + "  " + msg);
+            }
         }
     }
 
@@ -146,9 +159,12 @@ int main() {
     bool restored = false;
     std::vector<std::string> savedOpenSymbols;
     std::deque<EquitySamplePoint> savedEquityHistory;
+    std::map<std::string, AutoTraderBot::SentimentCacheEntry> savedSentimentCache;
     try {
-        restored = store.load(broker, bot, &savedOpenSymbols, &app.manualOverrides(), &savedEquityHistory);
+        restored = store.load(broker, bot, &savedOpenSymbols, &app.manualOverrides(),
+                              &savedEquityHistory, &savedSentimentCache);
         app.restoreEquityHistory(savedEquityHistory);
+        bot.restoreSentimentCache(savedSentimentCache);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "PersistenceStore::load failed: %s\n", e.what());
     }
@@ -226,7 +242,8 @@ int main() {
         saveAccum += dt;
         if (saveAccum >= 30.0) {
             saveAccum = 0.0;
-            try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides(), &app.equityHistory()); }
+            auto sentimentCache = bot.sentimentCacheSnapshot();
+            try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides(), &app.equityHistory(), &sentimentCache); }
             catch (const std::exception& e) {
                 std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
             }
@@ -249,7 +266,8 @@ int main() {
         glfwSwapBuffers(window);
     }
 
-    try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides(), &app.equityHistory()); }
+    auto finalSentimentCache = bot.sentimentCacheSnapshot();
+    try { store.save(broker, bot, currentOpenSymbols(), &app.manualOverrides(), &app.equityHistory(), &finalSentimentCache); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "PersistenceStore::save failed: %s\n", e.what());
     }

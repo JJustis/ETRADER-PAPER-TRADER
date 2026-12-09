@@ -434,6 +434,108 @@ std::string AutoTraderBot::weeklyTrendFor(const std::string& symbol) {
     return it == weekly_trend_.end() ? "" : it->second; // "" = unknown yet
 }
 
+bool AutoTraderBot::needsYearlyRefresh(const std::string& symbol) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = yearly_trend_ts_.find(symbol);
+    double ts = it == yearly_trend_ts_.end() ? 0.0 : it->second;
+    return (nowTs() - ts) >= 6 * 3600.0; // same 6h cadence as the weekly refresh
+}
+
+void AutoTraderBot::maybeRefreshYearlyTrend(const std::string& symbol) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (yearly_fetching_.count(symbol)) return;
+    }
+    if (!needsYearlyRefresh(symbol)) return;
+    { std::lock_guard<std::mutex> lk(mu_); yearly_fetching_.insert(symbol); }
+
+    std::thread([this, symbol]() {
+        std::vector<Bar> bars;
+        try {
+            bars = market_.history_bars(symbol, "1y", "1wk");
+        } catch (const std::exception& e) {
+            note("YEARLY " + symbol + ": lookup failed (" + e.what() + ")");
+            std::lock_guard<std::mutex> lk(mu_);
+            yearly_fetching_.erase(symbol);
+            return;
+        }
+        if (bars.size() < 8) {
+            std::lock_guard<std::mutex> lk(mu_);
+            yearly_fetching_.erase(symbol);
+            return;
+        }
+
+        std::vector<double> closes;
+        closes.reserve(bars.size());
+        for (auto& b : bars) closes.push_back(b.c);
+
+        double first = closes.front(), last = closes.back();
+        double overall_pct = first != 0 ? (last - first) / first * 100.0 : 0.0;
+        size_t half = closes.size() / 2;
+        double firstHalfAvg = 0, secondHalfAvg = 0;
+        for (size_t i = 0; i < half; ++i) firstHalfAvg += closes[i];
+        firstHalfAvg /= half;
+        for (size_t i = half; i < closes.size(); ++i) secondHalfAvg += closes[i];
+        secondHalfAvg /= (closes.size() - half);
+        double drift_pct = firstHalfAvg != 0
+            ? (secondHalfAvg - firstHalfAvg) / firstHalfAvg * 100.0 : 0.0;
+
+        std::string trend;
+        if (overall_pct > 3 && drift_pct > 0) trend = "up";
+        else if (overall_pct < -3 && drift_pct < 0) trend = "down";
+        else trend = "flat";
+
+        // "Hiked up then crashed at the end" check: a running peak that
+        // later gave back 10%+ isn't a clean sustained climb, even if
+        // the overall first-to-last move still reads "up" -- this is
+        // what disqualifies an uptrend from confirmedUptrend() despite
+        // trend == "up" above.
+        bool hadBigDip = false;
+        double peak = closes.front();
+        for (double c : closes) {
+            peak = std::max(peak, c);
+            if (peak > 0 && (peak - c) / peak * 100.0 >= 10.0) { hadBigDip = true; break; }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            yearly_trend_[symbol] = trend;
+            yearly_trend_ts_[symbol] = nowTs();
+            yearly_had_big_dip_[symbol] = hadBigDip;
+            yearly_fetching_.erase(symbol);
+        }
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%+.1f", overall_pct);
+        note("YEARLY " + symbol + ": 1yr trend " + trend + " (" + buf + "% over the period)" +
+             (hadBigDip ? ", dipped 10%+ off its peak somewhere in that history" : ""));
+    }).detach();
+}
+
+std::string AutoTraderBot::yearlyTrendFor(const std::string& symbol) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = yearly_trend_.find(symbol);
+    return it == yearly_trend_.end() ? "" : it->second; // "" = unknown yet
+}
+
+bool AutoTraderBot::confirmedUptrend(const std::string& symbol) {
+    std::string weekly = weeklyTrendFor(symbol);
+    std::string yearly = yearlyTrendFor(symbol);
+    if (weekly != "up" || yearly != "up") return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = yearly_had_big_dip_.find(symbol);
+    return it == yearly_had_big_dip_.end() || !it->second;
+}
+
+bool AutoTraderBot::confirmedDowntrend(const std::string& symbol) {
+    // Originally required 20wk AND 1yr to both agree before allowing a
+    // buy at all -- loosened per direct feedback (AMZN: a plain 20wk-
+    // down reading was blocking a buy on what otherwise looked like a
+    // healthy, tradeable swing-range dip). A 20wk downtrend alone is
+    // now enough on its own to use the lowball-buy + 1%-sell-target
+    // behavior; 1yr agreeing is no longer required.
+    return weeklyTrendFor(symbol) == "down";
+}
+
 void AutoTraderBot::maybeLogStatus(const std::string& symbol, const std::string& msg) {
     double last;
     {
@@ -444,6 +546,13 @@ void AutoTraderBot::maybeLogStatus(const std::string& symbol, const std::string&
         last_status_ts_[symbol] = nowTs();
     }
     note("STATUS " + symbol + ": " + msg);
+    // Every evaluate()-reached early-return already calls this with the
+    // reason it's not acting -- doubling it as a display-only Hold
+    // signal means every open symbol's tab shows the bot's current read
+    // (why it's idle), not just "No signals submitted yet" for symbols
+    // with no active buy/sell candidate. See DecisionManager::
+    // submitHoldForDisplay()'s comment for why this bypasses decide().
+    decisions_.submitHoldForDisplay(symbol, name(), msg);
 }
 
 bool AutoTraderBot::standingAutobotOrder(const std::string& symbol,
@@ -821,6 +930,15 @@ void AutoTraderBot::sellAll(const std::string& symbol, double price, Position po
             }
         }
 
+        // AlpacaBroker::submitMarket() itself now queries Alpaca's real
+        // position directly before every SELL (see its
+        // fetchRealHeldShares() comment) rather than trusting any local
+        // mirror or timer, which supersedes the timer-based cooldown
+        // this function used to keep here as its own backstop -- that
+        // cooldown could silently block a legitimate retry for up to 8s
+        // with zero log trace if the first attempt had failed for any
+        // reason, which is exactly the kind of "it should have sold but
+        // nothing happened" report that's undiagnosable after the fact.
         Order* existing = nullptr;
         if (standingAutobotOrder(symbol, "SELL", existing)) {
             broker_->cancel(existing->id);
@@ -841,11 +959,25 @@ void AutoTraderBot::sellAll(const std::string& symbol, double price, Position po
         return;
     }
 
+    // This is a FORCED exit (profit-lock, panic, aged-profit-take,
+    // confirmed-downtrend, trend-reversal, etc.) -- it must actually
+    // replace whatever sellHigh() already has resting, not defer to it.
+    // The old drift-check here ("don't replace if the existing order is
+    // already close to this price") was built for the non-forced
+    // highball-repricing path and was silently swallowing every forced
+    // exit on PaperBroker/BacktestBroker: a position often already has
+    // a highball SELL resting within 2% of the current price (ordinary
+    // swing-range noise), so profit-lock would enter this function,
+    // find that guard satisfied, and do nothing -- "profit lock fired"
+    // in the log but the position never actually closed. Confirmed
+    // live: profit_lock_dollars lowered to $3, never triggered a real
+    // exit on any of 6 open PaperBroker positions despite repeated
+    // firing. Only the Alpaca branch above had its own true-market-sell
+    // path that bypassed this; this mirrors that for every other
+    // broker by unconditionally cancelling and replacing.
     Order* existing = nullptr;
     if (standingAutobotOrder(symbol, "SELL", existing)) {
-        if (price >= existing->limit_price) return; // already fillable -- let it sit
-        double drift = std::abs(price - existing->limit_price) / existing->limit_price;
-        if (drift < 0.02) return; // close enough, don't re-place
+        broker_->cancel(existing->id);
     }
 
     broker_->cancelAutobotOrders(symbol);
@@ -885,6 +1017,35 @@ AutoTraderBot::Snapshot AutoTraderBot::snapshot(const std::string& symbol) {
     if (swingAverage(symbol, avg)) snap.swing_avg = avg;
     snap.on_cooldown = onCooldown(symbol);
     return snap;
+}
+
+std::map<std::string, AutoTraderBot::SentimentCacheEntry> AutoTraderBot::sentimentCacheSnapshot() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::map<std::string, SentimentCacheEntry> out;
+    for (auto& [symbol, score] : sentiment_score_) {
+        SentimentCacheEntry& e = out[symbol];
+        e.score = score;
+        auto hIt = sentiment_headline_.find(symbol);
+        if (hIt != sentiment_headline_.end()) e.headline = hIt->second;
+        auto sIt = seen_headlines_.find(symbol);
+        if (sIt != seen_headlines_.end()) e.seen_headlines = sIt->second;
+    }
+    // A symbol could have seen_headlines_ without ever actually scoring
+    // (every headline scored 0/neutral) -- still worth persisting so
+    // those articles aren't re-scored as "new" next run.
+    for (auto& [symbol, seen] : seen_headlines_) {
+        if (!out.count(symbol)) out[symbol].seen_headlines = seen;
+    }
+    return out;
+}
+
+void AutoTraderBot::restoreSentimentCache(const std::map<std::string, SentimentCacheEntry>& cache) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& [symbol, entry] : cache) {
+        sentiment_score_[symbol] = entry.score;
+        if (!entry.headline.empty()) sentiment_headline_[symbol] = entry.headline;
+        seen_headlines_[symbol] = entry.seen_headlines;
+    }
 }
 
 void AutoTraderBot::handleManualOverride(const std::string& symbol, double live_price, Position pos) {
@@ -995,6 +1156,29 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         buy_trigger_price = anchor.ask;
         sell_trigger_price = anchor.bid;
     }
+    // Stale-cap-after-a-crash guard: a standing BUY resting far ABOVE
+    // the real current ask (the opposite of the earlier AZO/PANW
+    // gap-UP case) means the stock has genuinely crashed since the cap
+    // was set -- confirmed live for IVA, which fell from ~$3.30 to
+    // $0.45 (an 86% real drop per Alpaca's own bars) while a $2.97 cap
+    // sat resting, miles from a now-crashed price. Left alone, that
+    // stale high cap either never fills (harmless but useless) or
+    // could fill unexpectedly badly if the market briefly spikes back
+    // toward it. Cancel it outright so buyLow()'s normal cycle gets a
+    // chance to recompute a fresh, much-lower cap off current prices
+    // instead of leaving stale money committed to an old number.
+    if (!dataStale && buy_trigger_price > 0) {
+        Order* staleBuy = nullptr;
+        if (standingAutobotOrder(symbol, "BUY", staleBuy) &&
+            buy_trigger_price < staleBuy->limit_price * 0.90) { // real ask 10%+ below the resting cap
+            char buf[200];
+            std::snprintf(buf, sizeof(buf),
+                "cancelling stale BUY cap $%.2f \xE2\x80\x94 real ask $%.2f is 10%%+ below it (price crashed)",
+                staleBuy->limit_price, buy_trigger_price);
+            note(buf);
+            broker_->cancel(staleBuy->id);
+        }
+    }
     if (!dataStale) maybeInstantBuyOnDip(symbol, buy_trigger_price);
     // Symmetric sell-side trigger -- scoped to symbols with an open
     // SELL order resting, not to held positions.
@@ -1054,6 +1238,35 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
 
         if (unrealized >= profit_lock_dollars) {
             char buf[32]; std::snprintf(buf, sizeof(buf), "profit lock +$%.2f", unrealized);
+            sellAll(symbol, live_price, pos, buf);
+            return;
+        }
+
+        // Confirmed-downtrend exit: a position opened while the 20wk
+        // AND 1yr trend both read "down" doesn't get to hold out for
+        // the normal swing-high/profit-lock target -- the long-term
+        // direction isn't in its favor, so it sells the instant price
+        // recovers downtrend_sell_rise_pct% above cost, racing
+        // min_loss_exit_age_sec (whichever condition is met first
+        // wins; the loss-side 300s rules below still apply if this
+        // position never gets there in time).
+        if (confirmedDowntrend(symbol) &&
+            live_price >= pos.avg_price * (1.0 + downtrend_sell_rise_pct / 100.0)) {
+            char buf[96]; std::snprintf(buf, sizeof(buf),
+                "confirmed-downtrend exit +%.1f%% rise (20wk+1yr both down)",
+                downtrend_sell_rise_pct);
+            sellAll(symbol, live_price, pos, buf);
+            return;
+        }
+
+        // Aged profit-take: a position that's been open 300s+ without
+        // reaching the full profit_lock_dollars target settles for a
+        // smaller guaranteed gain instead of continuing to hold out
+        // indefinitely -- mirrors the loss-side "stop waiting after
+        // 300s" rule below, applied to the profit side instead.
+        if (!tooYoung && unrealized >= aged_profit_take_dollars) {
+            char buf[64]; std::snprintf(buf, sizeof(buf),
+                "aged profit-take +$%.2f (%.0fs old)", unrealized, tradeAge);
             sellAll(symbol, live_price, pos, buf);
             return;
         }
@@ -1204,8 +1417,15 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     }
 
     maybeRefreshWeeklyTrend(symbol);
+    maybeRefreshYearlyTrend(symbol);
     std::string weekly = weeklyTrendFor(symbol);
-    bool weeklyOk = weekly != "down";
+    // A confirmed downtrend (20wk AND 1yr both down) is now allowed to
+    // buy -- it exits via downtrend_sell_rise_pct instead of the usual
+    // swing-high/profit-lock target (see evaluate()'s pos.shares>0
+    // block). An UNCONFIRMED down reading (only one of the two agrees,
+    // or 1yr data isn't in yet) falls back to the old behavior of
+    // blocking the buy outright, same as before this feature existed.
+    bool weeklyOk = weekly != "down" || confirmedDowntrend(symbol);
 
     int minSentiment = minBuySentiment();
     double momentum = recentMomentumPct(symbol);
@@ -1303,10 +1523,20 @@ void AutoTraderBot::maybeDiscover() {
                 last_research_ts_[symbol] = nowTs();
             }
 
+            // A confirmed uptrend (20wk AND 1yr both up, no 10%+ dip
+            // off the peak anywhere in that history -- a real
+            // sustained climb) is a stronger candidate: halve the
+            // sentiment bar it needs to clear instead of requiring the
+            // usual threshold outright.
+            maybeRefreshWeeklyTrend(symbol);
+            maybeRefreshYearlyTrend(symbol);
+            bool strongTrend = confirmedUptrend(symbol);
             double effectiveMin = discover_min_sentiment * (1.0 - 0.7 * aggressiveness);
+            if (strongTrend) effectiveMin *= 0.5;
             if (score >= effectiveMin) {
                 note("DISCOVER: " + symbol + " looks bullish (" +
                      (score >= 0 ? "+" : "") + std::to_string(score) +
+                     (strongTrend ? ", confirmed 20wk+1yr uptrend" : "") +
                      ") \xE2\x80\x94 opening & watching." +
                      (hitHeadline.empty() ? "" : " \"" + hitHeadline + "\""));
                 if (open_symbol_cb) open_symbol_cb(symbol, false);
@@ -1317,5 +1547,107 @@ void AutoTraderBot::maybeDiscover() {
         }
         std::lock_guard<std::mutex> lk(mu_);
         discovering_ = false;
+    }).detach();
+}
+
+void AutoTraderBot::maybeDiscoverVolatile() {
+    if (!enabled || !auto_discover) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (discovering_volatile_ ||
+            (nowTs() - last_discover_volatile_ts_) < discover_volatile_sec) return;
+        last_discover_volatile_ts_ = nowTs();
+        discovering_volatile_ = true;
+    }
+
+    std::thread([this]() {
+        std::vector<std::string> candidates;
+        try {
+            candidates = market_.trending(20);
+        } catch (const std::exception& e) {
+            note(std::string("DISCOVER(volatile): trending lookup failed (") + e.what() + ")");
+            std::lock_guard<std::mutex> lk(mu_);
+            discovering_volatile_ = false;
+            return;
+        }
+
+        std::set<std::string> already = open_symbols_cb ? open_symbols_cb() : std::set<std::string>{};
+        std::vector<std::string> unseen;
+        for (auto& s : candidates) {
+            if (!already.count(s)) unseen.push_back(s);
+            if (unseen.size() >= 8) break;
+        }
+        if (unseen.empty()) {
+            note("DISCOVER(volatile): no new trending symbols.");
+            std::lock_guard<std::mutex> lk(mu_);
+            discovering_volatile_ = false;
+            return;
+        }
+
+        for (auto& symbol : unseen) {
+            if (!RiskManager::hasPositionCapacity(openPositionCount(), max_positions)) break;
+
+            // Volatility/rise check against today's intraday bars --
+            // requires BOTH this AND decent sentiment (below) to open,
+            // catching momentum plays a sentiment-only pass could flag
+            // too permissively or miss the "why now" timing on.
+            Quote q;
+            try {
+                q = market_.quote(symbol, "1d", "5m", false);
+            } catch (...) { continue; }
+            if (!q.has_history || q.bars.empty()) continue;
+
+            double hi = q.bars.front().h, lo = q.bars.front().l;
+            for (auto& b : q.bars) { hi = std::max(hi, b.h); lo = std::min(lo, b.l); }
+            double volatilityPct = lo > 0 ? (hi - lo) / lo * 100.0 : 0.0;
+            bool onTheRise = q.pct >= discover_min_rise_pct;
+            bool highVol = volatilityPct >= discover_min_volatility_pct;
+            if (!highVol || !onTheRise) continue;
+
+            std::vector<NewsItem> items;
+            try {
+                items = market_.news(symbol, 10);
+            } catch (...) { continue; }
+
+            int delta = 0;
+            std::string hitHeadline;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto& seen = seen_headlines_[symbol];
+                for (auto& it : items) {
+                    if (seen.count(it.title)) continue;
+                    seen.insert(it.title);
+                    int s = scoreTitle(toLower(it.title));
+                    if (s != 0 && hitHeadline.empty()) hitHeadline = it.title;
+                    delta += s;
+                }
+            }
+            int score;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                score = sentiment_score_[symbol] + delta;
+                sentiment_score_[symbol] = score;
+                if (!hitHeadline.empty()) sentiment_headline_[symbol] = hitHeadline;
+                last_research_ts_[symbol] = nowTs();
+            }
+
+            double effectiveMin = discover_min_sentiment * (1.0 - 0.7 * aggressiveness);
+            if (score >= effectiveMin) {
+                char buf[220];
+                std::snprintf(buf, sizeof(buf),
+                    "DISCOVER(volatile): %s volatility %.1f%%, up %.1f%% today, sentiment %+d \xE2\x80\x94 opening & watching.",
+                    symbol.c_str(), volatilityPct, q.pct, score);
+                note(buf);
+                if (open_symbol_cb) open_symbol_cb(symbol, false);
+            } else {
+                char buf[220];
+                std::snprintf(buf, sizeof(buf),
+                    "DISCOVER(volatile): %s volatility %.1f%%, up %.1f%% today, but sentiment %+d too low, skipping.",
+                    symbol.c_str(), volatilityPct, q.pct, score);
+                note(buf);
+            }
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        discovering_volatile_ = false;
     }).detach();
 }

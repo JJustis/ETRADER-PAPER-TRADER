@@ -221,6 +221,74 @@ void UiApp::drawBrokerSelector() {
                "background instead of instantly, like Paper. Switching clears "
                "the bot's cooldown/open-trade tracking since those reference "
                "the previous broker's orders.");
+
+    ImGui::SameLine(0, 16);
+    if (ImGui::Button("Configure Alpaca...")) {
+        AlpacaCredentials existing = AlpacaCredentials::load();
+        std::snprintf(alpaca_paper_key_buf_, sizeof(alpaca_paper_key_buf_), "%s", existing.api_key.c_str());
+        std::snprintf(alpaca_paper_secret_buf_, sizeof(alpaca_paper_secret_buf_), "%s", existing.api_secret.c_str());
+        std::snprintf(alpaca_live_key_buf_, sizeof(alpaca_live_key_buf_), "%s", existing.live_api_key.c_str());
+        std::snprintf(alpaca_live_secret_buf_, sizeof(alpaca_live_secret_buf_), "%s", existing.live_api_secret.c_str());
+        alpaca_creds_save_msg_.clear();
+        want_open_alpaca_creds_modal_ = true;
+    }
+    Theme::hint("Enter your Alpaca Paper and/or Live API key/secret -- "
+               "no need to hand-edit any config file. Takes effect on "
+               "the next launch (brokers are set up once at startup).");
+    drawAlpacaCredentialsModal();
+}
+
+void UiApp::drawAlpacaCredentialsModal() {
+    if (want_open_alpaca_creds_modal_) {
+        ImGui::OpenPopup("alpaca_creds_modal");
+        want_open_alpaca_creds_modal_ = false;
+    }
+    if (ImGui::BeginPopupModal("alpaca_creds_modal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Alpaca API Credentials");
+        ImGui::TextDisabled("Get these from your Alpaca dashboard (alpaca.markets) --");
+        ImGui::TextDisabled("Paper and Live each have their OWN separate key pair.");
+        ImGui::Separator();
+
+        ImGui::TextColored(Theme::AccentAlt, "Paper (sandbox, fake money)");
+        ImGui::SetNextItemWidth(320);
+        ImGui::InputText("API Key##paper", alpaca_paper_key_buf_, sizeof(alpaca_paper_key_buf_));
+        ImGui::SetNextItemWidth(320);
+        ImGui::InputText("API Secret##paper", alpaca_paper_secret_buf_, sizeof(alpaca_paper_secret_buf_),
+                        ImGuiInputTextFlags_Password);
+
+        ImGui::Separator();
+        ImGui::TextColored(Theme::Down, "Live (real money)");
+        ImGui::SetNextItemWidth(320);
+        ImGui::InputText("API Key##live", alpaca_live_key_buf_, sizeof(alpaca_live_key_buf_));
+        ImGui::SetNextItemWidth(320);
+        ImGui::InputText("API Secret##live", alpaca_live_secret_buf_, sizeof(alpaca_live_secret_buf_),
+                        ImGuiInputTextFlags_Password);
+        Theme::hint("Leave blank if you don't want Live trading available at all.");
+
+        ImGui::Separator();
+        if (!alpaca_creds_save_msg_.empty()) {
+            ImGui::TextColored(Theme::Up, "%s", alpaca_creds_save_msg_.c_str());
+        }
+
+        if (Theme::accentButton("Save")) {
+            AlpacaCredentials creds;
+            creds.api_key = alpaca_paper_key_buf_;
+            creds.api_secret = alpaca_paper_secret_buf_;
+            creds.live_api_key = alpaca_live_key_buf_;
+            creds.live_api_secret = alpaca_live_secret_buf_;
+            try {
+                creds.save();
+                alpaca_creds_save_msg_ = "Saved. Restart the app for this to take effect.";
+            } catch (const std::exception& e) {
+                alpaca_creds_save_msg_ = std::string("Save failed: ") + e.what();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 std::set<std::string> UiApp::openSymbols() {
@@ -239,6 +307,8 @@ void UiApp::openSymbol(const std::string& symbolIn, bool select) {
     }
     SymbolState s;
     s.symbol = symbol;
+    s.opened_ts = std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     symbols_[symbol] = s;
     if (select) selected_symbol_ = symbol;
     requestQuote(symbol, true);
@@ -263,6 +333,7 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
                 q.bid_size = aq.bid_size;
                 q.ask_size = aq.ask_size;
                 q.has_bid_ask = aq.has_bid_ask;
+                q.bid_ask_estimated = aq.bid_ask_estimated;
                 q.change = 0.0;
                 q.pct = 0.0;
                 q.previous_close = 0.0;
@@ -310,7 +381,27 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
                 s.last_price = q.price;
                 s.has_quote = true;
                 last_prices_[symbol] = q.price;
-                market_cache_.updateAnchor(symbol, q);
+
+                // Bid/Ask shown to the user (and fed into the bot's own
+                // instant-buy/instant-sell triggers) are deliberately
+                // NOT Alpaca's raw provider quote -- that's the free
+                // IEX feed (single exchange, not consolidated) and can
+                // return ask=0 or a spread of hundreds of dollars for a
+                // thin/choppy symbol (confirmed live: RBLX ask=0, PANW/
+                // AZO spreads of $50-$400 on stocks that normally trade
+                // pennies wide), which both looks broken AND, if used
+                // directly, can rest a buy cap far from anything
+                // actually reachable. Instead: Bid = the 120s low plus
+                // a small offset, Ask = the raw 5-min high -- set
+                // exclusively by refreshBidAskFromHistory() on its own
+                // fixed 60s cadence, once 5 real minutes of clean live
+                // ticks exist. Stripped here (not just "not touched")
+                // so the raw provider bid/ask never shows even for the
+                // one tick before that function first runs.
+                Quote qNoBidAsk = q;
+                qNoBidAsk.bid = qNoBidAsk.ask = 0.0;
+                qNoBidAsk.has_bid_ask = false;
+                market_cache_.updateAnchor(symbol, qNoBidAsk);
                 market_cache_.updateCurrentPrice(symbol, q.price, DataSource::Live);
                 s.ticker.setAnchor(q.price, q.change);
                 if (q.has_history) {
@@ -365,11 +456,21 @@ void UiApp::tick(double dt) {
             market_cache_.updateCurrentPrice(
                 sym, displayed_price,
                 activeBrokerIsRemote() ? DataSource::Live : DataSource::Simulated);
+            double tick_now = std::chrono::duration<double>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
             s.prices.push_back(px);
-            s.price_timestamps.push_back(std::chrono::duration<double>(
-                std::chrono::system_clock::now().time_since_epoch()).count());
+            s.price_timestamps.push_back(tick_now);
             while (s.prices.size() > 600) s.prices.pop_front();
             while (s.price_timestamps.size() > 600) s.price_timestamps.pop_front();
+            // Bid/Ask's 120s/5min window reads from this buffer, NOT
+            // prices[]/price_timestamps[] above -- see SymbolState's
+            // live_ticks comment for why those can't be trusted for
+            // this (Yahoo's history backfill at symbol-open gets fake
+            // recent timestamps stamped on real but day-old prices).
+            s.live_ticks.push_back(px);
+            s.live_tick_timestamps.push_back(tick_now);
+            while (s.live_ticks.size() > 1200) s.live_ticks.pop_front(); // ~5min cushion at 0.3s/tick, generous
+            while (s.live_tick_timestamps.size() > 1200) s.live_tick_timestamps.pop_front();
             // PaperBroker/BacktestBroker's process() is pure local
             // computation (a map lookup and some arithmetic) -- free
             // to call every 0.3s. A remote broker's process() makes a
@@ -402,6 +503,12 @@ void UiApp::tick(double dt) {
         sampleEquity();
     }
 
+    bid_ask_refresh_accum_ += dt;
+    if (bid_ask_refresh_accum_ >= 60.0) {
+        bid_ask_refresh_accum_ = 0;
+        refreshBidAskFromHistory();
+    }
+
     bot_tick_accum_ += dt;
     if (bot_tick_accum_ >= 0.5) {
         bot_tick_accum_ = 0;
@@ -411,6 +518,7 @@ void UiApp::tick(double dt) {
         // which one keeps acting going forward.
         if (active_strategy_ == ActiveStrategy::Original) {
             bot_.maybeDiscover();
+            bot_.maybeDiscoverVolatile();
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
@@ -447,6 +555,7 @@ void UiApp::tick(double dt) {
             }
         } else {
             bot_.maybeDiscover();
+            bot_.maybeDiscoverVolatile();
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
@@ -488,6 +597,35 @@ void UiApp::draw() {
     drawBrokerSelector();
     drawStrategySelector();
     ImGui::Separator();
+
+    // Bid/Ask needs 5 real minutes of clean live ticks per symbol
+    // before it's trustworthy (see refreshBidAskFromHistory()'s
+    // comment) -- this bar shows whichever open symbol still has the
+    // most warm-up time left, so it's visible at a glance when Bid/Ask
+    // is still "-" because it's genuinely not ready yet, not because
+    // of a bug.
+    {
+        double now = std::chrono::duration<double>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        double maxRemaining = 0.0;
+        int warmingCount = 0;
+        for (auto& [sym, s] : symbols_) {
+            double remaining = 300.0 - (now - s.opened_ts);
+            if (remaining > 0.0) {
+                ++warmingCount;
+                maxRemaining = std::max(maxRemaining, remaining);
+            }
+        }
+        if (warmingCount > 0) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                "Bid/Ask warming up: %d symbol%s still building their first clean "
+                "5-min window (%.0fs remaining on the newest)",
+                warmingCount, warmingCount == 1 ? "" : "s", maxRemaining);
+            ImGui::TextColored(Theme::AccentAlt, "%s", buf);
+            ImGui::Separator();
+        }
+    }
 
     ImGui::SetNextItemWidth(140);
     ImGui::InputTextWithHint("##lookup", "Symbol e.g. AAPL", lookup_buf_,
@@ -932,10 +1070,11 @@ void UiApp::drawDashboard() {
     ImGui::Separator();
 
     ImGui::Text("Open Orders");
-    if (ImGui::BeginTable("orders", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+    if (ImGui::BeginTable("orders", 9, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("Symbol"); ImGui::TableSetupColumn("Side");
         ImGui::TableSetupColumn("Shares"); ImGui::TableSetupColumn("Cap");
-        ImGui::TableSetupColumn("Live"); ImGui::TableSetupColumn("Status");
+        ImGui::TableSetupColumn("Live"); ImGui::TableSetupColumn("Bid");
+        ImGui::TableSetupColumn("Ask"); ImGui::TableSetupColumn("Status");
         ImGui::TableSetupColumn("Note");
         ImGui::TableHeadersRow();
         for (auto& o : a.orders) {
@@ -951,6 +1090,25 @@ void UiApp::drawDashboard() {
             ImGui::TableNextColumn();
             auto it = last_prices_.find(o.symbol);
             ImGui::Text("%.2f", it != last_prices_.end() ? it->second : 0.0);
+            // Bid = 120s low + small offset, Ask = raw 5-min high (see
+            // requestQuote()'s comment) -- deliberately not Alpaca's
+            // raw provider quote, which on its free IEX feed can be
+            // missing or absurdly wide for a thin/choppy symbol. Live
+            // (last trade) can sit right at a resting order's cap while
+            // that's true -- confirmed live for PANW (last trade
+            // $471.05 essentially at a $470.94 buy cap, yet the order
+            // correctly never filled) -- so these columns show what the
+            // strategy is actually targeting instead.
+            Quote anchor;
+            bool haveBidAsk = market_cache_.anchorQuote(o.symbol, anchor) && anchor.has_bid_ask;
+            ImGui::TableNextColumn();
+            if (haveBidAsk) ImGui::Text("%.2f", anchor.bid);
+            else ImGui::TextDisabled("-");
+            ImGui::TableNextColumn();
+            if (haveBidAsk) ImGui::Text("%.2f", anchor.ask);
+            else {
+                ImGui::TextDisabled("-");
+            }
             ImGui::TableNextColumn(); ImGui::TextUnformatted(o.status.c_str());
             ImGui::TableNextColumn(); ImGui::TextUnformatted(o.note.c_str());
         }
@@ -964,7 +1122,14 @@ void UiApp::drawDashboard() {
         ImGui::TableSetupColumn("Sell target"); ImGui::TableSetupColumn("Unrealized");
         ImGui::TableHeadersRow();
         for (auto& [sym, pos] : a.positions) {
-            if (pos.shares <= 0) continue;
+            if (pos.shares == 0) continue;
+            // Negative shares (a short) are still shown, in red, rather
+            // than silently filtered out -- a short should never happen
+            // (no strategy here is designed to manage one), but if the
+            // oversell guards in AlpacaBroker ever miss a case, this
+            // makes it immediately visible instead of looking like the
+            // position just vanished while cash moved on its own.
+            bool isShort = pos.shares < 0;
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             // Invisible full-row Selectable underneath the symbol text
@@ -1068,7 +1233,9 @@ void UiApp::drawDashboard() {
                 ImGui::EndPopup();
             }
             ImGui::PopID();
-            ImGui::TableNextColumn(); ImGui::Text("%d", pos.shares);
+            ImGui::TableNextColumn();
+            if (isShort) ImGui::TextColored(Theme::Down, "%d (SHORT)", pos.shares);
+            else ImGui::Text("%d", pos.shares);
             ImGui::TableNextColumn(); ImGui::Text("%.2f", pos.avg_price);
             auto it = last_prices_.find(sym);
             double last = it != last_prices_.end() ? it->second : 0.0;
@@ -1110,6 +1277,36 @@ void UiApp::drawDashboard() {
             double u = (last - pos.avg_price) * pos.shares;
             ImGui::TextColored(u >= 0 ? Theme::Up : Theme::Down,
                                "%+.2f", u);
+        }
+        ImGui::EndTable();
+    }
+
+    ImGui::Text("Filled Orders");
+    if (ImGui::BeginTable("filled_orders", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Symbol"); ImGui::TableSetupColumn("Side");
+        ImGui::TableSetupColumn("Shares"); ImGui::TableSetupColumn("Fill Price");
+        ImGui::TableSetupColumn("Filled At"); ImGui::TableSetupColumn("P&L");
+        ImGui::TableHeadersRow();
+        // Most recent first -- orders vector is append-only, so the
+        // tail holds the newest activity. Capped to the last 30 so this
+        // doesn't grow into an ever-scrolling wall as the session runs.
+        int shown = 0;
+        for (auto it = a.orders.rbegin(); it != a.orders.rend() && shown < 30; ++it) {
+            if (it->status != "FILLED") continue;
+            ++shown;
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(it->symbol.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextColored(it->side == "BUY" ? Theme::Down : Theme::Up, "%s", it->side.c_str());
+            ImGui::TableNextColumn(); ImGui::Text("%d", it->shares);
+            ImGui::TableNextColumn(); ImGui::Text("%.2f", it->filled_price);
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(it->filled_at.c_str());
+            ImGui::TableNextColumn();
+            if (it->side == "SELL") {
+                ImGui::TextColored(it->pnl >= 0 ? Theme::Up : Theme::Down, "%+.2f", it->pnl);
+            } else {
+                ImGui::TextDisabled("-"); // P&L only realized on the closing (SELL) leg
+            }
         }
         ImGui::EndTable();
     }
@@ -1293,6 +1490,45 @@ void UiApp::drawPriceChart(const SymbolState& s, float height) {
                                       ImVec2(p.x - r, p.y - r),
                                       ImVec2(p.x + r, p.y - r), col);
             }
+        }
+    }
+}
+
+void UiApp::refreshBidAskFromHistory() {
+    double now = std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    for (auto& [symbol, s] : symbols_) {
+        // Don't compute Bid/Ask at all until a full clean 5 real
+        // minutes of live ticks exist since this symbol was opened --
+        // anything less risks a narrow/misleading window, and there's
+        // no contaminated history to fall back on here (see
+        // live_ticks's own comment), unlike prices[]/price_timestamps[].
+        if (now - s.opened_ts < 300.0) continue;
+
+        double low120 = 0.0, high120 = 0.0, high300 = 0.0;
+        bool any120 = false, any300 = false;
+        for (size_t i = 0; i < s.live_ticks.size() && i < s.live_tick_timestamps.size(); ++i) {
+            double age = now - s.live_tick_timestamps[i];
+            double p = s.live_ticks[i];
+            if (age <= 120.0) {
+                if (!any120) { low120 = high120 = p; any120 = true; }
+                else { low120 = std::min(low120, p); high120 = std::max(high120, p); }
+            }
+            if (age <= 300.0) {
+                if (!any300) { high300 = p; any300 = true; }
+                else { high300 = std::max(high300, p); }
+            }
+        }
+        if (any120 || any300) {
+            Quote existing;
+            double bid = 0.0, ask = 0.0;
+            if (market_cache_.anchorQuote(symbol, existing)) {
+                bid = existing.bid;
+                ask = existing.ask;
+            }
+            if (any120) bid = low120 * 1.001; // small offset above the 120s low
+            if (any300) ask = high300;        // raw 5-min high, no offset
+            market_cache_.updateBidAsk(symbol, bid, ask);
         }
     }
 }

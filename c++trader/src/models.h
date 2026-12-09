@@ -99,6 +99,15 @@ struct Quote {
     double bid = 0.0, ask = 0.0;
     int64_t bid_size = 0, ask_size = 0;
     bool has_bid_ask = false;
+    // True when bid/ask above look broken (missing, or an absurdly
+    // wide spread) -- Alpaca's free IEX feed sometimes returns ask=0 or
+    // a nonsensically wide spread for a thin/choppy symbol (confirmed
+    // live: RBLX ask=0, PANW/AZO spreads of $50-$400 on stocks that
+    // normally trade pennies wide). bid/ask still hold the raw
+    // (possibly-broken) values from the provider; callers with their
+    // own price history (UiApp) substitute a 5-min low/high instead of
+    // trusting these when this flag is set, and label it "(est.)".
+    bool bid_ask_estimated = false;
     double volume = 0.0;
     double previous_close = 0.0;
     int64_t market_timestamp = 0; // unix seconds, provider's regularMarketTime

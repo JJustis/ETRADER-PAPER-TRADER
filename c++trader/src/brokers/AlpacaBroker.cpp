@@ -103,6 +103,16 @@ std::string AlpacaBroker::authedRequest(const std::string& method, const std::st
     return http_request(method, url, config_.api_key, config_.api_secret, body);
 }
 
+int AlpacaBroker::fetchRealHeldShares(const std::string& symbol) {
+    try {
+        std::string body = authedRequest("GET", trading_base_url_ + "/positions/" + symbol);
+        json j = json::parse(body);
+        return static_cast<int>(std::stod(j.value("qty", "0")));
+    } catch (...) {
+        return 0; // no position (404) or a transient failure -- either way, treat as "nothing confirmed held"
+    }
+}
+
 void AlpacaBroker::loadAccount() {
     std::string body = authedRequest("GET", trading_base_url_ + "/account");
     json j = json::parse(body);
@@ -221,8 +231,12 @@ Order& AlpacaBroker::submitLimit(const std::string& symbol, const std::string& s
     // app's strategies are designed to hold shorts, so this is a hard
     // clamp rather than a soft warning.
     if (side == "SELL" && !allow_short) {
+        // Ask Alpaca directly rather than trusting the local mirror or
+        // a timer -- see fetchRealHeldShares()'s header comment. Done
+        // OUTSIDE mu_ since it's a real network call (same rule as
+        // authedRequest() generally).
+        int held = fetchRealHeldShares(symbol);
         std::lock_guard<std::mutex> lk(mu_);
-        int held = accounts_[current_].positions[symbol].shares;
         if (shares > held) {
             if (held <= 0) {
                 throw std::invalid_argument(
@@ -230,6 +244,15 @@ Order& AlpacaBroker::submitLimit(const std::string& symbol, const std::string& s
             }
             shares = held; // clamp instead of rejecting outright -- still get out of what's actually held
         }
+    } else if (side == "BUY") {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto dbIt = last_buy_ts_.find(symbol);
+        if (dbIt != last_buy_ts_.end() && nowTs() - dbIt->second < kBuyDebounceSec) {
+            throw std::invalid_argument(
+                "Refusing BUY " + symbol + ": another buy for this symbol was just placed, "
+                "waiting for the local position mirror to catch up with its fill");
+        }
+        last_buy_ts_[symbol] = nowTs();
     }
 
     // Insert a placeholder synchronously (fast, no network) so the
@@ -330,9 +353,35 @@ Order& AlpacaBroker::submitMarket(const std::string& symbol, const std::string& 
     if (shares <= 0) throw std::invalid_argument("Shares must be greater than zero.");
     if (side != "BUY" && side != "SELL") throw std::invalid_argument("side must be BUY or SELL");
 
+    // Same oversell guard as submitLimit() -- this is the path
+    // sellAll() (forced panic/TP/trend-reversal exits), instant-
+    // sell-on-rise, and the manual "Sell now" button all use. Queries
+    // Alpaca directly (see fetchRealHeldShares()) rather than trusting
+    // the local mirror or a timer -- done OUTSIDE mu_ since it's a
+    // real network call.
+    if (side == "SELL") {
+        int held = fetchRealHeldShares(symbol);
+        if (shares > held) {
+            if (held <= 0) {
+                throw std::invalid_argument(
+                    "Refusing SELL " + symbol + ": no shares held (would open a short)");
+            }
+            shares = held;
+        }
+    }
+
     std::string placeholderId = "pending-" + hexId();
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (side == "BUY") {
+            auto dbIt = last_buy_ts_.find(symbol);
+            if (dbIt != last_buy_ts_.end() && nowTs() - dbIt->second < kBuyDebounceSec) {
+                throw std::invalid_argument(
+                    "Refusing BUY " + symbol + ": another buy for this symbol was just placed, "
+                    "waiting for the local position mirror to catch up with its fill");
+            }
+            last_buy_ts_[symbol] = nowTs();
+        }
         Order order;
         order.id = placeholderId;
         order.symbol = symbol;
@@ -694,6 +743,19 @@ Quote AlpacaBroker::fetchMarketQuote(const std::string& symbol) {
     out.bid_size = quote["quote"].value("bs", int64_t{0});
     out.ask_size = quote["quote"].value("as", int64_t{0});
     out.has_bid_ask = out.bid > 0.0 && out.ask > 0.0;
+
+    // Alpaca's free IEX feed (single-exchange, not consolidated) can
+    // return ask=0 or a spread far wider than any real market for a
+    // thin/choppy symbol -- confirmed live: RBLX ask=0, PANW spread
+    // $443-$493, AZO spread $2842-$3239 on stocks that normally trade
+    // pennies to a couple dollars wide. Flagged here via
+    // bid_ask_estimated (despite bid/ask still holding the raw,
+    // possibly-broken values) so the caller -- UiApp, which has real
+    // 5-min price history this broker doesn't -- knows to substitute
+    // its own 5-min low/high instead of trusting these numbers.
+    out.bid_ask_estimated = !out.has_bid_ask ||
+        (out.price > 0.0 && (out.ask - out.bid) / out.price > 0.02); // >2% of price
+
     out.fetched_at = nowTs();
     out.source = DataSource::Live;
     return out;

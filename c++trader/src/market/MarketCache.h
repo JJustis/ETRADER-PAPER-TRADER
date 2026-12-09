@@ -38,9 +38,36 @@ public:
     void updateAnchor(const std::string& symbol, const Quote& q) {
         std::lock_guard<std::mutex> lk(mu_);
         auto& e = cache_[symbol];
+        // Bid/ask ownership belongs entirely to updateBidAsk() (see its
+        // own comment) -- preserve whatever it last set rather than
+        // overwriting with q's (deliberately stripped, see UiApp::
+        // requestQuote()) bid/ask every ~15s quote poll. Without this,
+        // updateBidAsk()'s 60s-fresh values got wiped back to 0/false
+        // by the very next poll, making Bid/Ask flicker in for a few
+        // seconds right after each 60s refresh and then vanish again.
+        double preservedBid = e.last_real_quote.bid;
+        double preservedAsk = e.last_real_quote.ask;
+        bool preservedHasBidAsk = e.last_real_quote.has_bid_ask;
         e.last_real_quote = q;
+        e.last_real_quote.bid = preservedBid;
+        e.last_real_quote.ask = preservedAsk;
+        e.last_real_quote.has_bid_ask = preservedHasBidAsk;
         e.anchor_fetched_at = q.fetched_at;
         e.has_anchor = true;
+    }
+
+    // Overwrites just the anchor's bid/ask (and has_bid_ask), leaving
+    // price/fetched_at/everything else untouched -- for
+    // UiApp::refreshBidAskFromHistory()'s own 60s cadence, which is
+    // intentionally decoupled from updateAnchor()'s per-quote-poll
+    // cadence (~15s) so Bid/Ask hold steady for a full minute at a
+    // time instead of jittering with every poll.
+    void updateBidAsk(const std::string& symbol, double bid, double ask) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& e = cache_[symbol];
+        e.last_real_quote.bid = bid;
+        e.last_real_quote.ask = ask;
+        e.last_real_quote.has_bid_ask = true;
     }
 
     // Called every tick with the current displayable price (real or

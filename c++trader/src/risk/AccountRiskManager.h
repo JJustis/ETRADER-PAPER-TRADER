@@ -27,7 +27,7 @@
 // name lookup issue BacktestBroker's Config hit (see BacktestBroker.h).
 struct AccountRiskConfig {
     double max_daily_loss_dollars = -500.0; // kill switch: halt new entries once crossed
-    double max_symbol_exposure_pct = 25.0;  // max % of equity in any one symbol
+    double max_symbol_exposure_pct = 50.0;  // max % of equity in any one symbol
     int max_trades_per_window = 10;         // rate limit
     double trade_rate_window_sec = 60.0;
     double duplicate_order_window_sec = 2.0; // suppress identical same-symbol/side orders this close together

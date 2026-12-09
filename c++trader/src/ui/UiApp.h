@@ -7,6 +7,7 @@
 #include "strategies/ClassicSwingBot.h"
 #include "strategies/VolAdaptiveBot.h"
 #include "core/EquitySamplePoint.h"
+#include "core/AlpacaCredentials.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -41,6 +42,20 @@ struct SymbolState {
                                           // tick instead of guessing by index
     double last_price = 0;
     bool has_quote = false;
+
+    // Genuine real-time ticks only, gathered after this symbol was
+    // opened -- deliberately separate from prices[]/price_timestamps[]
+    // above, which get Yahoo's historical closes backfilled into them
+    // at symbol-open with FAKE recent timestamps (spaced back from
+    // "now" at the live-tick interval, since Yahoo's history has no
+    // real per-point timestamp of its own). That contamination made a
+    // 120s/5min window computed from prices[] include day-old closing
+    // prices as if they'd "just happened," producing nonsensical
+    // Bid/Ask (confirmed live: PANW/AZO spreads of $50-$400) --
+    // Bid/Ask must only ever be computed from this clean buffer.
+    std::deque<double> live_ticks;
+    std::deque<double> live_tick_timestamps;
+    double opened_ts = 0; // when this symbol was first opened -- for the "warming up" status bar
     std::vector<NewsItem> news;
     double last_news_fetch = 0;
     bool news_fetch_in_flight = false;
@@ -132,6 +147,13 @@ private:
     std::deque<EquitySamplePoint> equity_history_;
     void sampleEquity();
     void drawEquityChart(float height);
+
+    // Bid/Ask (120s-low+offset / 5min-high, see requestQuote()'s
+    // comment) refresh on their own fixed 60s cadence, independent of
+    // the ~15s quote-poll cycle -- holds steady for a full minute at a
+    // time rather than jittering with every quote poll.
+    double bid_ask_refresh_accum_ = 0;
+    void refreshBidAskFromHistory();
     bool broker_poll_in_flight_ = false;
 
     struct RegisteredBroker {
@@ -142,6 +164,23 @@ private:
     std::vector<RegisteredBroker> registered_brokers_;
     int active_broker_idx_ = -1;
     void drawBrokerSelector();
+
+    // "Configure Alpaca..." modal -- lets a packaged build's user enter
+    // Paper/Live API key+secret through the UI instead of hand-editing
+    // ~/.cpptrader_alpaca.json, which a non-technical user wouldn't
+    // know to do. Writes via AlpacaCredentials::save(); takes effect on
+    // next launch (brokers are constructed once in main.cpp before
+    // UiApp exists, so a freshly-entered credential can't retroactively
+    // register a new broker into registered_brokers_ without a much
+    // more invasive runtime-reconstruction change, which is out of
+    // scope here -- the modal says this explicitly).
+    bool want_open_alpaca_creds_modal_ = false;
+    char alpaca_paper_key_buf_[64] = "";
+    char alpaca_paper_secret_buf_[80] = "";
+    char alpaca_live_key_buf_[64] = "";
+    char alpaca_live_secret_buf_[80] = "";
+    std::string alpaca_creds_save_msg_;
+    void drawAlpacaCredentialsModal();
 
     bool activeBrokerIsRemote() const;
     void pollRemoteBrokerInBackground();

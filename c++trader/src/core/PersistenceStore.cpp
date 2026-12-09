@@ -101,7 +101,8 @@ PersistenceStore::PersistenceStore(std::string path) : path_(std::move(path)) {}
 void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
                             const std::vector<std::string>& open_symbols,
                             const ManualOverride* overrides,
-                            const std::deque<EquitySamplePoint>* equity_history) const {
+                            const std::deque<EquitySamplePoint>* equity_history,
+                            const std::map<std::string, AutoTraderBot::SentimentCacheEntry>* sentiment_cache) const {
     json j;
     j["version"] = 1;
 
@@ -131,6 +132,20 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
             pointsJson.push_back({{"ts", p.ts}, {"equity", p.equity}, {"realized_pnl", p.realized_pnl}});
         }
         j["equity_history"] = pointsJson;
+    }
+
+    if (sentiment_cache) {
+        json cacheJson = json::object();
+        for (auto& [symbol, entry] : *sentiment_cache) {
+            json e;
+            e["score"] = entry.score;
+            e["headline"] = entry.headline;
+            json seen = json::array();
+            for (auto& h : entry.seen_headlines) seen.push_back(h);
+            e["seen_headlines"] = seen;
+            cacheJson[symbol] = e;
+        }
+        j["sentiment_cache"] = cacheJson;
     }
 
     j["bot"] = {
@@ -175,7 +190,8 @@ void PersistenceStore::save(const PaperBroker& broker, const AutoTraderBot& bot,
 bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot,
                             std::vector<std::string>* out_open_symbols,
                             ManualOverride* out_overrides,
-                            std::deque<EquitySamplePoint>* out_equity_history) const {
+                            std::deque<EquitySamplePoint>* out_equity_history,
+                            std::map<std::string, AutoTraderBot::SentimentCacheEntry>* out_sentiment_cache) const {
     std::ifstream in(path_);
     if (!in) return false; // no save file yet -- not an error
 
@@ -213,6 +229,18 @@ bool PersistenceStore::load(PaperBroker& broker, AutoTraderBot& bot,
             p.equity = pj.value("equity", 0.0);
             p.realized_pnl = pj.value("realized_pnl", 0.0);
             out_equity_history->push_back(p);
+        }
+    }
+
+    if (out_sentiment_cache && j.contains("sentiment_cache")) {
+        for (auto& [symbol, ej] : j["sentiment_cache"].items()) {
+            AutoTraderBot::SentimentCacheEntry entry;
+            entry.score = ej.value("score", 0);
+            entry.headline = ej.value("headline", "");
+            if (ej.contains("seen_headlines")) {
+                for (auto& h : ej["seen_headlines"]) entry.seen_headlines.insert(h.get<std::string>());
+            }
+            (*out_sentiment_cache)[symbol] = entry;
         }
     }
 

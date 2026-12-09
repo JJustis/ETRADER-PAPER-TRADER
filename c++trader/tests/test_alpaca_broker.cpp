@@ -144,12 +144,23 @@ TEST(submit_limit_records_order_with_alpaca_id) {
 
 TEST(submit_market_sell_places_order_with_no_limit_price) {
     std::string capturedBody;
-    int call = 0;
-    auto b = makeBroker([&call, &capturedBody](const std::string&, const std::string&,
-                                               const std::string&, const std::string&,
-                                               const std::string& body) {
-        ++call;
-        if (call == 1) return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+    auto b = makeBroker([&capturedBody](const std::string& method, const std::string& url,
+                                        const std::string&, const std::string&,
+                                        const std::string& body) {
+        if (url.find("/account") != std::string::npos && method == "GET") {
+            return json({{"account_number", "PA1"}, {"cash", "10000"}}).dump();
+        }
+        if (url.find("/positions/AAPL") != std::string::npos) {
+            // submitMarket()'s fetchRealHeldShares() check -- must report
+            // the 10 shares this test is about to sell.
+            return json({{"symbol", "AAPL"}, {"qty", "10"}}).dump();
+        }
+        if (url.find("/positions") != std::string::npos) {
+            return json::array().dump(); // loadAccount()'s positions fetch -- none yet
+        }
+        if (url.find("/orders") != std::string::npos && method == "GET") {
+            return json::array().dump(); // loadAccount()'s open-orders fetch
+        }
         capturedBody = body;
         return json({{"id", "market-order-1"}, {"status", "new"}}).dump();
     });

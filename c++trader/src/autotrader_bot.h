@@ -71,9 +71,39 @@ public:
     bool auto_discover = true;
     double discover_sec = 120.0;
     int discover_min_sentiment = 2;
+    // Separate from the sentiment-only discovery pass above -- scans
+    // the same trending list every 6 minutes for symbols that are BOTH
+    // showing decent news sentiment AND exhibiting high intraday
+    // volatility or a strong upward move, catching momentum plays a
+    // sentiment-only pass could flag too permissively or miss the
+    // "why now" timing on.
+    double discover_volatile_sec = 360.0;
+    double discover_min_volatility_pct = 3.0; // today's (high-low)/low, as a percent
+    double discover_min_rise_pct = 2.0;       // today's %-change vs previous close, must be positive and at least this
     double swing_window_sec = 300.0;
     double aggressiveness = 0.3;
     double profit_lock_dollars = 5.0;
+    // A fresh position still holds out for the full profit_lock_dollars
+    // (or the swing-high target). Once a position has been open
+    // min_loss_exit_age_sec (the same 300s window the loss-side "stop
+    // waiting" rule uses) without reaching that, settle for this
+    // smaller guaranteed gain instead of continuing to hold out for
+    // one that may never come -- same spirit as the loss-side 300s
+    // rule, just for the profit side.
+    double aged_profit_take_dollars = 3.0;
+    // Positions opened in a confirmed (20wk AND 1yr) downtrend sell the
+    // instant price reaches this %-above-cost, racing the existing
+    // min_loss_exit_age_sec-based rules below (whichever condition is
+    // met first wins) -- a confirmed downtrend doesn't get to hold out
+    // for the normal swing-high/full profit-lock target, since the
+    // long-term direction isn't in the position's favor.
+    double downtrend_sell_rise_pct = 1.0;
+    // 20wk-down used to hard-block new buys outright. Now a CONFIRMED
+    // downtrend (20wk AND 1yr both down) is allowed to buy via the
+    // normal lowball entry -- just exits at downtrend_sell_rise_pct
+    // instead of the usual target. An unconfirmed down reading (only
+    // one of the two agrees, or 1yr data isn't available yet) falls
+    // back to the old safer behavior of blocking the buy.
     double min_loss_exit_age_sec = 300.0;
     double panic_loss_pct = -5.0;     // sell immediately if unrealized % loss crosses this
     double panic_loss_dollars = -50.0; // sell immediately if unrealized $ loss crosses this
@@ -113,6 +143,7 @@ public:
     // Call once per tick per watched symbol with its live price.
     void evaluate(const std::string& symbol, double live_price) override;
     void maybeDiscover();
+    void maybeDiscoverVolatile();
 
     bool isEnabled() const override { return enabled; }
     void setEnabled(bool e) override { enabled = e; }
@@ -134,6 +165,23 @@ public:
     };
     Snapshot snapshot(const std::string& symbol);
 
+    // Article-cache persistence: sentiment scores/headlines/seen-
+    // headline sets are otherwise in-memory only and reset to empty on
+    // every restart, meaning the bot's "opinion" of every symbol starts
+    // from zero each run even though the actual articles behind that
+    // opinion haven't gone anywhere. Saved/restored by PersistenceStore
+    // alongside everything else so sentiment carries forward across
+    // restarts instead of starting blank -- re-scored by maybeDiscover/
+    // research() as usual going forward, this just seeds that state
+    // from what was already known rather than discarding it.
+    struct SentimentCacheEntry {
+        int score = 0;
+        std::string headline;
+        std::set<std::string> seen_headlines;
+    };
+    std::map<std::string, SentimentCacheEntry> sentimentCacheSnapshot();
+    void restoreSentimentCache(const std::map<std::string, SentimentCacheEntry>& cache);
+
 private:
     BrokerInterface* broker_;
     ManualOverride* overrides_ = nullptr;
@@ -154,9 +202,15 @@ private:
     std::map<std::string, double> open_trade_peak_; // highest price seen while holding
     std::map<std::string, std::string> weekly_trend_; // "up"|"down"|"flat"
     std::map<std::string, double> weekly_trend_ts_;
+    std::map<std::string, std::string> yearly_trend_; // "up"|"down"|"flat"
+    std::map<std::string, double> yearly_trend_ts_;
+    std::map<std::string, bool> yearly_had_big_dip_; // true if 1yr history dipped 10%+ off its peak
+    std::set<std::string> yearly_fetching_;
     std::set<std::string> weekly_fetching_;
     double last_discover_ts_ = 0.0;
     bool discovering_ = false;
+    double last_discover_volatile_ts_ = 0.0;
+    bool discovering_volatile_ = false;
     std::map<std::string, double> last_status_ts_;
     double status_interval_sec_ = 60.0;
 
@@ -249,6 +303,26 @@ private:
     bool needsWeeklyRefresh(const std::string& symbol);
     void maybeRefreshWeeklyTrend(const std::string& symbol);
     std::string weeklyTrendFor(const std::string& symbol);
+
+    // 1-year counterpart to the 20-week trend above -- same up/down/
+    // flat classification, computed from 1yr/1wk bars instead of the
+    // weekly_bars() endpoint. A confirmed long-term trend (both the
+    // 20wk AND 1yr readings agreeing) drives two things: an uptrend is
+    // a stronger Discover candidate (so long as it hasn't dipped 10%+
+    // off its peak within that history -- a "hike then crash" pattern,
+    // not a clean trend), and a confirmed downtrend REPLACES the old
+    // hard block on new buys with a lowball entry plus a tight 1%-
+    // above-cost sell target that races the existing 300s-age rules
+    // (whichever condition is met first wins).
+    bool needsYearlyRefresh(const std::string& symbol);
+    void maybeRefreshYearlyTrend(const std::string& symbol);
+    std::string yearlyTrendFor(const std::string& symbol);
+    // True only when 20wk AND 1yr both read "up" AND the 1yr history
+    // never dipped 10%+ off its running peak (a real sustained climb,
+    // not one that gave most of it back at the end).
+    bool confirmedUptrend(const std::string& symbol);
+    // True only when 20wk AND 1yr both read "down".
+    bool confirmedDowntrend(const std::string& symbol);
 
     void maybeLogStatus(const std::string& symbol, const std::string& msg);
     void trackFills(const std::string& symbol);
