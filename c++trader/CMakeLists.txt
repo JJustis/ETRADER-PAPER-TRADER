@@ -10,6 +10,7 @@ find_package(CURL REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(OpenGL REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
 
 set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
 
@@ -33,6 +34,9 @@ add_executable(cpptrader
     src/main.cpp
     src/market/MarketData.cpp
     src/brokers/PaperBroker.cpp
+    src/brokers/PaperTrader2Broker.cpp
+    src/brokers/PaperTrader3Broker.cpp
+    src/brokers/PaperTrader4Broker.cpp
     src/autotrader_bot.cpp
     src/strategies/GeneticTuner.cpp
     src/strategies/ClassicSwingBot.cpp
@@ -41,6 +45,7 @@ add_executable(cpptrader
     src/brokers/OAuth1.cpp
     src/brokers/EtradeBroker.cpp
     src/brokers/AlpacaBroker.cpp
+    src/brokers/AlpacaV2Broker.cpp
     src/core/PersistenceStore.cpp
     src/core/AlpacaCredentials.cpp
     src/risk/AccountRiskManager.cpp
@@ -51,7 +56,7 @@ target_link_libraries(cpptrader PRIVATE
     CURL::libcurl
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
-    pthread
+    Threads::Threads
 )
 
 # Unit tests: no GUI/curl/json deps needed — PaperBroker and
@@ -60,6 +65,7 @@ enable_testing()
 add_executable(cpptrader_tests
     tests/run_tests.cpp
     tests/test_paper_broker.cpp
+    tests/test_papertrader2_broker.cpp
     tests/test_genetic_tuner.cpp
     tests/test_risk_manager.cpp
     tests/test_market_cache.cpp
@@ -77,11 +83,15 @@ add_executable(cpptrader_tests
     tests/test_alpaca_broker.cpp
     src/market/MarketData.cpp
     src/brokers/PaperBroker.cpp
+    src/brokers/PaperTrader2Broker.cpp
+    src/brokers/PaperTrader3Broker.cpp
+    src/brokers/PaperTrader4Broker.cpp
     src/brokers/BacktestBroker.cpp
     src/brokers/OAuth1.cpp
     src/brokers/EtradeBroker.cpp
     tests/test_etrade_broker.cpp
     src/brokers/AlpacaBroker.cpp
+    src/brokers/AlpacaV2Broker.cpp
     src/strategies/GeneticTuner.cpp
     src/core/PersistenceStore.cpp
     src/risk/AccountRiskManager.cpp
@@ -92,7 +102,7 @@ target_link_libraries(cpptrader_tests PRIVATE
     CURL::libcurl
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
-    pthread
+    Threads::Threads
 )
 add_test(NAME cpptrader_tests COMMAND cpptrader_tests)
 
@@ -108,5 +118,5 @@ target_include_directories(cleanup_alpaca_duplicates PRIVATE src)
 target_link_libraries(cleanup_alpaca_duplicates PRIVATE
     CURL::libcurl
     nlohmann_json::nlohmann_json
-    pthread
+    Threads::Threads
 )

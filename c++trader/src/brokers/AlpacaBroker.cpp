@@ -1,8 +1,11 @@
 #include "AlpacaBroker.h"
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 
@@ -73,8 +76,10 @@ double nowTs() {
 
 std::string hhmmss() {
     auto t = std::time(nullptr);
+    struct tm tmResult;
+    localtime_r(&t, &tmResult);
     char buf[16];
-    std::strftime(buf, sizeof(buf), "%H:%M:%S", std::localtime(&t));
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", &tmResult);
     return buf;
 }
 } // namespace
@@ -113,12 +118,52 @@ int AlpacaBroker::fetchRealHeldShares(const std::string& symbol) {
     }
 }
 
+namespace {
+// starting_cash must be the TRUE original deposit, set once, ever --
+// not "whatever cash happens to be right now," which is what every
+// loadAccount() call used to set it to. Since loadAccount() runs on
+// EVERY app restart (and this app restarts often during active
+// development, and will on every normal close/reopen for any user),
+// that reset cash/equity to nonsense-swinging numbers every single
+// time: confirmed live, realized_pnl derived from a reset starting_cash
+// jumped to -$4,200 in one tick purely because the app happened to
+// restart while $10,500+ was tied up in open positions (making "cash
+// right now" look artificially low, which then got misread as "the
+// account's true original deposit"). This persists the real baseline
+// to disk, keyed by Alpaca's own account number, written once and
+// never overwritten again.
+std::string baselinePath() {
+    const char* home = std::getenv("HOME");
+    return (home ? std::string(home) : std::string(".")) + "/.cpptrader_alpaca_baseline.json";
+}
+
+double loadOrSetStartingCash(const std::string& accountId, double currentCash) {
+    std::string path = baselinePath();
+    json root;
+    {
+        std::ifstream in(path);
+        if (in) {
+            try { in >> root; } catch (...) { root = json::object(); }
+        }
+    }
+    if (root.contains(accountId)) {
+        return root[accountId].get<double>();
+    }
+    root[accountId] = currentCash;
+    std::ofstream out(path);
+    if (out) out << root.dump(2);
+    return currentCash;
+}
+} // namespace
+
 void AlpacaBroker::loadAccount() {
     std::string body = authedRequest("GET", trading_base_url_ + "/account");
     json j = json::parse(body);
 
     std::string accountId = j.value("account_number", "alpaca");
     double cash = std::stod(j.value("cash", "0"));
+    double equityAtLaunch = std::stod(j.value("equity", "0"));
+    double startingCash = loadOrSetStartingCash(accountId, cash);
 
     // Seed positions from Alpaca's real holdings -- without this, cash
     // reflects every fill ever recorded against this paper account
@@ -169,15 +214,116 @@ void AlpacaBroker::loadAccount() {
         // Non-fatal -- same tolerance as the positions fetch above.
     }
 
+    double positionMarketValueAtLaunch = 0.0;
+    for (auto& [sym, pos] : positions) positionMarketValueAtLaunch += pos.shares * pos.avg_price;
+
     std::lock_guard<std::mutex> lk(mu_);
     Account& a = accounts_[accountId.empty() ? "default" : accountId];
     a.name = accountId;
     a.cash = cash;
-    a.starting_cash = cash;
+    a.starting_cash = startingCash;
     for (auto& [sym, pos] : positions) a.positions[sym] = pos;
     for (auto& o : openOrdersFromAlpaca) a.orders.push_back(o);
     current_ = accountId;
     account_loaded_ = true;
+
+    // Session-relative Realized P/L baseline captured HERE, not from
+    // the first applyAccountUpdate() poll -- that poll can land while
+    // loadHistoricalFillsInBackground()/applyPositionUpdates() are
+    // still reconciling positions on a separate thread/cycle, so
+    // positionMarketValue at that moment could be transiently wrong
+    // (some positions seeded, others not yet), baking a bogus offset
+    // into session_baseline_realized_pnl_ for the rest of the session
+    // (confirmed live: realized P/L swung to -$1500+ and stayed there).
+    // loadAccount()'s own cash/equity/positions fetch above is a single
+    // consistent synchronous snapshot with nothing else running yet,
+    // so it's the only point that's actually safe to anchor from.
+    session_baseline_realized_pnl_ = equityAtLaunch - positionMarketValueAtLaunch - startingCash;
+}
+
+void AlpacaBroker::loadHistoricalFillsInBackground() {
+    // Seeds real trade history from Alpaca's own FILL activity log (the
+    // FULL history, paginated -- not just the last 200 orders),
+    // replayed in chronological order per-symbol so every restored
+    // SELL gets a REAL pnl instead of the "+0.00" placeholder a lazier
+    // version of this left on every restored sell. Correct retroactive
+    // P&L needs the real average cost basis AT THE TIME of each
+    // historical sell, which only a full chronological replay can
+    // reconstruct -- there is no shortcut field Alpaca provides that
+    // gives this directly per-fill. Split out of loadAccount() so it
+    // can run on a background thread: paginating through an account's
+    // full fill history made the whole app visibly hang for 10-20+
+    // seconds on startup when this ran synchronously before the window
+    // even appeared.
+    std::vector<Order> closedOrdersFromAlpaca;
+    try {
+        std::map<std::string, std::pair<double, double>> runningPos; // symbol -> (shares, total cost)
+        std::string pageToken;
+        int pages = 0;
+        while (pages < 200) { // 200*100 = 20,000 fills -- effectively unbounded for any realistic account history. A hard, much lower cap here previously left any symbol with history older than the cutoff starting its FIFO replay from "0 shares held," computing a guaranteed-wrong pnl on its first replayed sell against a phantom near-zero cost basis (confirmed live: QS showed +$999.60 on a sell that was actually small/unremarkable).
+            ++pages;
+            std::string url = trading_base_url_ +
+                "/account/activities/FILL?direction=asc&page_size=100";
+            if (!pageToken.empty()) url += "&page_token=" + pageToken;
+            std::string fillBody = authedRequest("GET", url);
+            json fillArr = json::parse(fillBody);
+            if (!fillArr.is_array() || fillArr.empty()) break;
+
+            for (auto& f : fillArr) {
+                Order order;
+                order.id = f.value("order_id", "") + ":" + f.value("id", "");
+                order.symbol = f.value("symbol", "");
+                std::string side = f.value("side", "buy");
+                order.side = side == "buy" ? "BUY" : "SELL";
+                order.shares = static_cast<int>(std::stod(f.value("qty", "0")));
+                double fillPrice = std::stod(f.value("price", "0"));
+                order.filled_price = fillPrice;
+                order.filled_at = f.value("transaction_time", "");
+                order.status = "FILLED";
+                order.account = current_;
+
+                auto& rp = runningPos[order.symbol];
+                if (order.side == "BUY") {
+                    rp.second += fillPrice * order.shares;
+                    rp.first += order.shares;
+                    order.pnl = 0.0;
+                } else {
+                    double avgCost = rp.first > 0 ? rp.second / rp.first : fillPrice;
+                    order.pnl = (fillPrice - avgCost) * order.shares;
+                    rp.second -= avgCost * order.shares;
+                    rp.first -= order.shares;
+                    if (rp.first <= 0) { rp.first = 0; rp.second = 0; }
+                }
+                order.note = "autobot (restored from Alpaca)";
+                if (!order.id.empty() && order.shares > 0) closedOrdersFromAlpaca.push_back(order);
+            }
+            pageToken = fillArr.back().value("id", "");
+            if (fillArr.size() < 100) break; // last page
+        }
+        // Keep only the most recent ~250 as actual Order objects --
+        // every live order-status poll does a linear id search through
+        // the WHOLE a.orders list (see applyOrderUpdates()), so storing
+        // thousands of fills there turned every single poll into a real
+        // performance problem (confirmed live: the app froze/pegged
+        // CPU). The full chronological replay above still runs over
+        // everything available, so recent trades' pnl is correctly
+        // computed against the real historical cost basis -- this only
+        // trims how much of that history actually gets kept as
+        // in-memory Order objects for display.
+        if (closedOrdersFromAlpaca.size() > 250) {
+            closedOrdersFromAlpaca.erase(
+                closedOrdersFromAlpaca.begin(),
+                closedOrdersFromAlpaca.end() - 250);
+        }
+    } catch (...) {
+        // Non-fatal -- whatever pages were successfully fetched before
+        // a failure are kept (closedOrdersFromAlpaca already has them),
+        // rather than discarding the whole batch.
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    Account& a = accounts_[current_];
+    for (auto& o : closedOrdersFromAlpaca) a.orders.push_back(o);
 }
 
 Account& AlpacaBroker::addAccount(const std::string& nameIn, double cash) {
@@ -500,6 +646,18 @@ bool AlpacaBroker::process(const std::string& symbol, double /*price*/) {
 }
 
 std::string AlpacaBroker::fetchOrdersJson(const std::string& symbol) {
+    // symbol is accepted (and also accepts a comma-separated list --
+    // Alpaca's /orders?symbols= param supports multiple) so a caller
+    // with many open tickers can fetch ALL of them in ONE request
+    // instead of one sequential request per symbol. The latter was a
+    // real, confirmed performance problem: with 17+ open symbols, a
+    // single 5s poll cycle meant 17+ sequential HTTP round-trips on one
+    // background thread, sustained indefinitely -- live CPU use stayed
+    // pegged at 50%+ and the UI felt frozen. applyOrderUpdates() below
+    // doesn't actually use its own `symbol` parameter for anything
+    // (matching is purely by order id), so a multi-symbol batched
+    // response works through the exact same path unmodified.
+    //
     // Network-only, no state mutation -- safe to call from a
     // background thread (see UiApp::pollRemoteBrokerInBackground,
     // which calls this off the main thread and then marshals the
@@ -509,7 +667,7 @@ std::string AlpacaBroker::fetchOrdersJson(const std::string& symbol) {
     // that concurrently with the main thread's reads for display
     // would be a data race).
     if (!account_loaded_) return "";
-    std::string url = trading_base_url_ + "/orders?symbols=" + symbol + "&status=all&limit=50";
+    std::string url = trading_base_url_ + "/orders?symbols=" + symbol + "&status=all&limit=500";
     try {
         return authedRequest("GET", url);
     } catch (...) {
@@ -526,10 +684,43 @@ bool AlpacaBroker::applyOrderUpdates(const std::string& symbol, const std::strin
     }
     if (!arr.is_array()) return false;
 
+    // Process in chronological FILL order (filled_at), not submitted_at
+    // and not whatever order Alpaca's response happens to list them in.
+    // submitted_at is when an order was PLACED, not when it actually
+    // filled -- a resting limit order can be submitted long before a
+    // brand-new order that fills first. Confirmed live: an AR BUY
+    // submitted shortly before a much-older resting AR SELL's fill
+    // still sorted after it by submitted_at, so the SELL's pnl got
+    // computed against a stale/zero pos.avg_price from BEFORE the BUY
+    // in the same batch had updated it (CSCO/AR briefly showed
+    // +$948.68/+$994.95 against real fills worth ~$0.27). Sorting by
+    // filled_at instead means pnl is always computed against whatever
+    // avg_price the position actually had at the real moment of each
+    // fill. Orders missing filled_at (not filled yet, or older test
+    // fixtures) sort first via the empty-string default.
+    // filled_at is present-but-null (not absent) for any order that
+    // hasn't filled yet -- json::value() throws type_error.302 ("type
+    // must be string, but is null") rather than falling back to the
+    // default in that case, since the key DOES exist. Confirmed live:
+    // this crashed the whole app (uncaught json::type_error, SIGABRT)
+    // the moment any batch contained a still-open order alongside a
+    // filled one. Pull the field out through a null-safe helper instead
+    // of relying on .value()'s default.
+    auto filledAtOrEmpty = [](const json& o) -> std::string {
+        if (!o.contains("filled_at") || o["filled_at"].is_null()) return "";
+        return o["filled_at"].get<std::string>();
+    };
+    std::vector<json> sorted;
+    sorted.reserve(arr.size());
+    for (auto& item : arr) sorted.push_back(item);
+    std::stable_sort(sorted.begin(), sorted.end(), [&filledAtOrEmpty](const json& x, const json& y) {
+        return filledAtOrEmpty(x) < filledAtOrEmpty(y);
+    });
+
     std::lock_guard<std::mutex> lk(mu_);
     Account& a = accounts_[current_];
     bool changed = false;
-    for (auto& remote : arr) {
+    for (auto& remote : sorted) {
         std::string orderId = remote.value("id", "");
         std::string remoteStatus = remote.value("status", "");
 
@@ -555,21 +746,66 @@ bool AlpacaBroker::applyOrderUpdates(const std::string& symbol, const std::strin
                     : local->shares;
                 if (filledQty <= 0) filledQty = local->shares;
 
-                Position& pos = a.positions[symbol];
+                // cash/realized_pnl are NOT touched here anymore --
+                // applyAccountUpdate() is now the sole source of truth
+                // for both, re-fetched directly from Alpaca's real
+                // /account on every poll. Incrementally accumulating
+                // them here only for fills this local mirror personally
+                // witnessed meant any fill that happened during an app
+                // restart (common during active development) was real
+                // on Alpaca's side but permanently invisible to this
+                // path, silently drifting local cash/realized_pnl ever
+                // further from Alpaca's truth with every restart
+                // (confirmed live: local mirror read $16,791.34
+                // realized P&L while Alpaca's real account showed
+                // equity consistent with a net LOSS). Position/share
+                // bookkeeping below is still updated immediately here
+                // (ahead of the next position-poll) since
+                // applyPositionUpdates() already independently
+                // corrects it if this ever drifts.
+                // Use the order's OWN symbol (from the remote JSON),
+                // not this function's `symbol` parameter -- that
+                // parameter is now effectively meaningless since
+                // UiApp::pollRemoteBrokerInBackground batches ALL open
+                // tickers into one request and passes "" for symbol.
+                // Using the stale parameter here made every symbol in
+                // a batch share ONE garbage position bucket keyed by
+                // the empty string, cross-contaminating every pnl
+                // calculation in the same poll cycle -- confirmed
+                // live: SENS (a real small loss) displayed +$1966.90,
+                // IVA (also a real small loss) displayed +$997.34,
+                // both corrupted by whichever OTHER symbol's fills
+                // happened to land in the shared bucket first.
+                Position& pos = a.positions[local->symbol];
                 if (local->side == "BUY") {
                     double cost = fillPrice * filledQty;
                     double old_value = pos.shares * pos.avg_price;
                     int new_shares = pos.shares + filledQty;
                     pos.avg_price = new_shares > 0 ? (old_value + cost) / new_shares : 0.0;
                     pos.shares = new_shares;
-                    a.cash -= cost;
                     a.total_bought += cost;
                     local->pnl = 0.0;
                 } else {
+                    // pos.shares == 0 here means this local mirror has
+                    // NO real tracked cost basis for this symbol right
+                    // now -- either a position fully closed earlier this
+                    // session (which deliberately zeros avg_price right
+                    // below) or one this mirror never saw a BUY for at
+                    // all (loadHistoricalFillsInBackground() populates
+                    // a.orders with its own correct historical pnl per
+                    // trade, but never touches a.positions -- it's
+                    // orders-only, not a position-tracking path).
+                    // Computing (fillPrice - 0) * filledQty against that
+                    // phantom zero basis fabricates the ENTIRE sale
+                    // proceeds as "profit" -- confirmed live: DJT SELL
+                    // 284 @ $3.49 showed exactly +$991.16 (284 * 3.49,
+                    // i.e. 100% of proceeds with zero cost subtracted),
+                    // BB SELL 91 @ $10.92 showed exactly +$993.72, same
+                    // pattern. Leaving pnl at the "unknown" placeholder
+                    // (0.0) is strictly less wrong than inventing a
+                    // fake windfall.
                     double proceeds = fillPrice * filledQty;
-                    double pnl = (fillPrice - pos.avg_price) * filledQty;
-                    a.cash += proceeds;
-                    a.realized_pnl += pnl;
+                    double pnl = pos.shares > 0 ? (fillPrice - pos.avg_price) * filledQty : 0.0;
                     pos.shares -= filledQty;
                     if (pos.shares <= 0) { pos.shares = 0; pos.avg_price = 0; }
                     a.total_sold += proceeds;
@@ -635,6 +871,65 @@ bool AlpacaBroker::applyPositionUpdates(const std::string& positionsJsonBody) {
             changed = true;
         }
     }
+    return changed;
+}
+
+std::string AlpacaBroker::fetchAccountJson() {
+    if (!account_loaded_) return "";
+    try {
+        return authedRequest("GET", trading_base_url_ + "/account");
+    } catch (...) {
+        return ""; // transient network/API failure -- retry next poll
+    }
+}
+
+bool AlpacaBroker::applyAccountUpdate(const std::string& accountJsonBody) {
+    json j;
+    try {
+        j = json::parse(accountJsonBody);
+    } catch (...) {
+        return false;
+    }
+    if (!j.contains("cash") || !j.contains("equity")) return false;
+
+    double realCash = std::stod(j.value("cash", "0"));
+    double realEquity = std::stod(j.value("equity", "0"));
+
+    std::lock_guard<std::mutex> lk(mu_);
+    Account& a = accounts_[current_];
+    bool changed = std::abs(a.cash - realCash) > 0.001;
+
+    // realized_pnl means the same thing it does for PaperBroker: profit
+    // already "banked" from CLOSED trades, excluding whatever's still
+    // tied up in open positions. Using cash alone here was wrong --
+    // cash drops the instant a BUY opens a position (money just moved
+    // into the position, nothing was lost), which this formula
+    // misread as a loss, producing exactly the contradiction reported
+    // live: realized showing negative while account value (equity)
+    // was actually going up. equity already nets cash + position
+    // market value together, so equity minus the original deposit
+    // correctly isolates true realized gain/loss regardless of how
+    // much is currently deployed in open positions.
+    double positionMarketValue = 0.0;
+    for (auto& [sym, pos] : a.positions) positionMarketValue += pos.shares * pos.avg_price;
+    double allTimeRealizedPnl = realEquity - positionMarketValue - a.starting_cash;
+
+    // Realized P/L displayed in the UI is session-relative (resets to
+    // $0 each time the app launches), NOT all-time-cumulative since
+    // starting_cash was first recorded -- user request: a multi-week-
+    // old baseline made "realized $5,100" meaningless at a glance since
+    // it reflected gains from long before this particular session.
+    // starting_cash itself stays untouched (still needed as the stable
+    // anchor the all-time formula above is built from); only the
+    // session offset is new. session_baseline_realized_pnl_ is set once
+    // by loadAccount() itself (a single consistent synchronous snapshot
+    // taken before any background polling starts) -- NOT captured here
+    // on first call, which could race with position reconciliation
+    // still in flight and bake in a wrong offset for the rest of the
+    // session (confirmed live: realized P/L swung to -$1500+ and never
+    // recovered).
+    a.realized_pnl = allTimeRealizedPnl - session_baseline_realized_pnl_;
+    a.cash = realCash;
     return changed;
 }
 

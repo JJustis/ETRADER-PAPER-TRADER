@@ -2,6 +2,7 @@
 #include "imgui.h"
 #include "Theme.h"
 #include "brokers/AlpacaBroker.h"
+#include "brokers/AlpacaV2Broker.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -157,20 +158,61 @@ void UiApp::pollRemoteBrokerInBackground() {
     // to make a network call, not something every BrokerInterface
     // implementation needs to expose.
     auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
-    if (!alpaca) return;
+    auto* alpacaV2 = alpaca ? nullptr : dynamic_cast<AlpacaV2Broker*>(broker_);
+    if (!alpaca && !alpacaV2) return;
 
     std::vector<std::string> syms;
     for (auto& [sym, s] : symbols_) syms.push_back(sym);
     if (syms.empty()) return;
 
+    if (alpacaV2) {
+        // AlpacaV2Broker's realized_pnl/cash are its own incremental
+        // bookkeeping (PaperBroker-style) -- no applyAccountUpdate()
+        // exists or should exist here (see AlpacaV2Broker.h's header
+        // comment for why re-deriving from /account was the root cause
+        // of AlpacaBroker's whole bug history). Only orders + positions
+        // need polling.
+        broker_poll_in_flight_ = true;
+        std::thread([this, alpacaV2, syms]() {
+            std::string symbolList;
+            for (size_t i = 0; i < syms.size(); ++i) {
+                if (i) symbolList += ",";
+                symbolList += syms[i];
+            }
+            std::string body = alpacaV2->fetchOrdersJson(symbolList);
+            postToMainThread([this, alpacaV2, body]() {
+                if (!body.empty()) alpacaV2->applyOrderUpdates("", body);
+            });
+            std::string posBody = alpacaV2->fetchPositionsJson();
+            postToMainThread([this, alpacaV2, posBody]() {
+                if (!posBody.empty()) alpacaV2->applyPositionUpdates(posBody);
+            });
+            postToMainThread([this]() { broker_poll_in_flight_ = false; });
+        }).detach();
+        return;
+    }
+
     broker_poll_in_flight_ = true;
     std::thread([this, alpaca, syms]() {
-        for (auto& sym : syms) {
-            std::string body = alpaca->fetchOrdersJson(sym);
-            postToMainThread([this, alpaca, sym, body]() {
-                if (!body.empty()) alpaca->applyOrderUpdates(sym, body);
-            });
+        // One batched request for ALL open symbols instead of one
+        // sequential request per symbol -- with many tickers open,
+        // the old per-symbol loop meant a single 5s poll cycle could
+        // take many seconds of sequential network round-trips on this
+        // one background thread, confirmed live as sustained 50%+ CPU
+        // and a genuinely frozen-feeling UI. Alpaca's /orders?symbols=
+        // accepts a comma-separated list, and applyOrderUpdates()
+        // doesn't actually use its own `symbol` argument for matching
+        // (it's purely by order id), so this works through the exact
+        // same path unmodified.
+        std::string symbolList;
+        for (size_t i = 0; i < syms.size(); ++i) {
+            if (i) symbolList += ",";
+            symbolList += syms[i];
         }
+        std::string body = alpaca->fetchOrdersJson(symbolList);
+        postToMainThread([this, alpaca, body]() {
+            if (!body.empty()) alpaca->applyOrderUpdates("", body);
+        });
         // Reconcile the local position mirror against Alpaca's real
         // /positions on the same cadence -- see AlpacaBroker.h's
         // applyPositionUpdates() comment for why this matters: without
@@ -183,8 +225,40 @@ void UiApp::pollRemoteBrokerInBackground() {
         postToMainThread([this, alpaca, posBody]() {
             if (!posBody.empty()) alpaca->applyPositionUpdates(posBody);
         });
+        // Re-fetch cash/realized_pnl directly from Alpaca's real
+        // /account on the same cadence, same reasoning as positions
+        // above -- see AlpacaBroker.h's applyAccountUpdate() comment.
+        std::string acctBody = alpaca->fetchAccountJson();
+        postToMainThread([this, alpaca, acctBody]() {
+            if (!acctBody.empty()) alpaca->applyAccountUpdate(acctBody);
+        });
         postToMainThread([this]() { broker_poll_in_flight_ = false; });
     }).detach();
+}
+
+void UiApp::pollLiveAlpacaQuotes() {
+    if (!live_alpaca_quote_fetcher_) return;
+    for (auto& [sym, s] : symbols_) {
+        if (live_alpaca_fetch_in_flight_.count(sym)) continue;
+        live_alpaca_fetch_in_flight_.insert(sym);
+        std::thread([this, sym]() {
+            double price = 0.0;
+            try {
+                price = live_alpaca_quote_fetcher_(sym);
+            } catch (...) {
+                price = 0.0;
+            }
+            postToMainThread([this, sym, price]() {
+                live_alpaca_fetch_in_flight_.erase(sym);
+                auto it = symbols_.find(sym);
+                if (it == symbols_.end()) return;
+                if (price > 0.0) {
+                    it->second.live_alpaca_ticker.setAnchor(price, 0.0);
+                    it->second.has_live_alpaca_quote = true;
+                }
+            });
+        }).detach();
+    }
 }
 
 bool UiApp::activeBrokerIsRemote() const {
@@ -192,6 +266,31 @@ bool UiApp::activeBrokerIsRemote() const {
         return false;
     }
     return registered_brokers_[active_broker_idx_].is_remote;
+}
+
+double UiApp::strategyEvaluationPrice(const std::string& symbol,
+                                      double fallback) const {
+    if (!activeBrokerIsRemote()) return fallback;
+
+    // LiveTicker is only a display aid. Feeding its random walk into a real
+    // Alpaca strategy makes a synthetic uptick trigger a buy/sell decision
+    // at a price the exchange never quoted. A remote strategy gets the last
+    // real provider quote instead; no anchor means there is no safe price
+    // on which to evaluate this tick.
+    double anchor = 0.0;
+    if (!market_cache_.anchorPrice(symbol, anchor)) return 0.0;
+    return anchor;
+}
+
+double UiApp::positionMarkPrice(const std::string& symbol,
+                                double fallback) const {
+    if (!activeBrokerIsRemote()) return fallback;
+    Quote quote;
+    if (!market_cache_.anchorQuote(symbol, quote)) return fallback;
+    if (quote.has_bid_ask && !quote.bid_ask_estimated && quote.bid > 0.0) {
+        return quote.bid;
+    }
+    return quote.price > 0.0 ? quote.price : fallback;
 }
 
 void UiApp::drawBrokerSelector() {
@@ -315,16 +414,75 @@ void UiApp::openSymbol(const std::string& symbolIn, bool select) {
 }
 
 void UiApp::requestQuote(const std::string& symbol, bool full) {
+    if (quote_request_queued_.insert(symbol).second) {
+        pending_quote_requests_.emplace_back(symbol, full);
+    } else if (full) {
+        for (auto& request : pending_quote_requests_) {
+            if (request.first == symbol) request.second = true;
+        }
+    }
+}
+
+void UiApp::dispatchNextQuoteRequest() {
+    double now = std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // Watchdog: free any slot that's been stuck far longer than any
+    // legitimate request could take. The stuck thread (if it ever does
+    // complete) finds its symbol's postToMainThread callback still
+    // safe to run, just redundant.
+    for (auto it = quote_requests_in_flight_.begin(); it != quote_requests_in_flight_.end();) {
+        if (now - it->second >= kQuoteDispatchWatchdogSec) {
+            it = quote_requests_in_flight_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    while (static_cast<int>(quote_requests_in_flight_.size()) < kMaxConcurrentQuoteRequests &&
+           !pending_quote_requests_.empty()) {
+        auto [symbol, full] = pending_quote_requests_.front();
+        pending_quote_requests_.pop_front();
+        quote_requests_in_flight_[symbol] = now;
+        fetchQuoteInBackground(symbol, full);
+    }
+}
+
+void UiApp::fetchQuoteInBackground(const std::string& symbol, bool full) {
     std::thread([this, symbol, full]() {
         Quote q;
         bool gotQuote = false;
         auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
+        auto* alpacaV2 = alpaca ? nullptr : dynamic_cast<AlpacaV2Broker*>(broker_);
 
         auto fetchAlpacaQuote = [&]() -> bool {
-            if (!alpaca || !alpaca->isReady()) return false;
+            if (!alpaca && !alpacaV2) return false;
+            if (alpaca && !alpaca->isReady()) return false;
+            if (alpacaV2 && !alpacaV2->isReady()) return false;
             try {
-                Quote aq = alpaca->fetchMarketQuote(symbol);
+                Quote aq = alpaca ? alpaca->fetchMarketQuote(symbol) : alpacaV2->fetchMarketQuote(symbol);
                 if (aq.price <= 0) return false;
+                // Preserve previous_close from an already-fetched Yahoo
+                // quote (the `full` path above) if we have one, else fall
+                // back to whatever this symbol's cached anchor already
+                // knows (market_cache_ is the thread-safe store every
+                // periodic poll already reads/writes, so it survives
+                // across calls to this function unlike a local variable)
+                // -- Alpaca's quote endpoint has no previous-close field
+                // of its own, and change/pct were previously hardcoded to
+                // 0.0 unconditionally, which meant every Alpaca-sourced
+                // quote showed ZERO %/$ change no matter how much the
+                // real price had actually moved, on EVERY poll (not just
+                // the first) since setAnchor() re-derives prev_close from
+                // change on every single call.
+                double prevClose = gotQuote ? q.previous_close : 0.0;
+                if (prevClose <= 0.0) {
+                    Quote cachedAnchor;
+                    if (market_cache_.anchorQuote(symbol, cachedAnchor) &&
+                        cachedAnchor.previous_close > 0.0) {
+                        prevClose = cachedAnchor.previous_close;
+                    }
+                }
                 if (!gotQuote) q = Quote{};
                 q.symbol = symbol;
                 q.price = aq.price;
@@ -334,9 +492,9 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
                 q.ask_size = aq.ask_size;
                 q.has_bid_ask = aq.has_bid_ask;
                 q.bid_ask_estimated = aq.bid_ask_estimated;
-                q.change = 0.0;
-                q.pct = 0.0;
-                q.previous_close = 0.0;
+                q.previous_close = prevClose;
+                q.change = prevClose > 0.0 ? aq.price - prevClose : 0.0;
+                q.pct = prevClose > 0.0 ? (aq.price - prevClose) / prevClose * 100.0 : 0.0;
                 q.source = DataSource::Live;
                 q.fetched_at = aq.fetched_at;
                 gotQuote = true;
@@ -367,10 +525,12 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
             try {
                 q = market_.quote(symbol, "1d", full ? "1m" : "5m", full);
                 gotQuote = true;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[QUOTE DEBUG] %s: both Alpaca and Yahoo failed -- %s\n",
+                             symbol.c_str(), e.what());
             } catch (...) {
-                // Yahoo failed (rate-limited, network issue, etc.). If
-                // Alpaca was not already tried, there is no live quote
-                // for this cycle; leave the symbol untouched.
+                std::fprintf(stderr, "[QUOTE DEBUG] %s: both Alpaca and Yahoo failed -- unknown error\n",
+                             symbol.c_str());
             }
         }
         if (gotQuote) {
@@ -382,26 +542,22 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
                 s.has_quote = true;
                 last_prices_[symbol] = q.price;
 
-                // Bid/Ask shown to the user (and fed into the bot's own
-                // instant-buy/instant-sell triggers) are deliberately
-                // NOT Alpaca's raw provider quote -- that's the free
-                // IEX feed (single exchange, not consolidated) and can
-                // return ask=0 or a spread of hundreds of dollars for a
-                // thin/choppy symbol (confirmed live: RBLX ask=0, PANW/
-                // AZO spreads of $50-$400 on stocks that normally trade
-                // pennies wide), which both looks broken AND, if used
-                // directly, can rest a buy cap far from anything
-                // actually reachable. Instead: Bid = the 120s low plus
-                // a small offset, Ask = the raw 5-min high -- set
-                // exclusively by refreshBidAskFromHistory() on its own
-                // fixed 60s cadence, once 5 real minutes of clean live
-                // ticks exist. Stripped here (not just "not touched")
-                // so the raw provider bid/ask never shows even for the
-                // one tick before that function first runs.
-                Quote qNoBidAsk = q;
-                qNoBidAsk.bid = qNoBidAsk.ask = 0.0;
-                qNoBidAsk.has_bid_ask = false;
-                market_cache_.updateAnchor(symbol, qNoBidAsk);
+                // Keep a narrow, valid Alpaca bid/ask as the executable
+                // quote. The old path stripped every provider quote and
+                // replaced it with a synthetic 120s-low/5min-high estimate;
+                // that estimate is useful for a chart but is not a price
+                // at which Alpaca can actually fill an order. Reject only
+                // missing/absurdly-wide quotes, and let the history helper
+                // mark those as estimated for display.
+                if (q.has_bid_ask && !q.bid_ask_estimated) {
+                    market_cache_.updateAnchor(symbol, q);
+                } else {
+                    Quote qWithoutExecutableBidAsk = q;
+                    qWithoutExecutableBidAsk.bid = qWithoutExecutableBidAsk.ask = 0.0;
+                    qWithoutExecutableBidAsk.has_bid_ask = false;
+                    qWithoutExecutableBidAsk.bid_ask_estimated = true;
+                    market_cache_.updateAnchor(symbol, qWithoutExecutableBidAsk);
+                }
                 market_cache_.updateCurrentPrice(symbol, q.price, DataSource::Live);
                 s.ticker.setAnchor(q.price, q.change);
                 if (q.has_history) {
@@ -420,6 +576,13 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
                             now - (s.prices.size() - 1 - i) * 0.3);
                     }
                 }
+                quote_request_queued_.erase(symbol);
+                quote_requests_in_flight_.erase(symbol);
+            });
+        } else {
+            postToMainThread([this, symbol]() {
+                quote_request_queued_.erase(symbol);
+                quote_requests_in_flight_.erase(symbol);
             });
         }
         // If gotQuote is still false here, both Yahoo and (if
@@ -433,10 +596,21 @@ void UiApp::requestQuote(const std::string& symbol, bool full) {
 void UiApp::tick(double dt) {
     drainMainThreadQueue();
 
+    // Serialize quote traffic. A single worker fetches one symbol at a
+    // time, dispatched every 250ms, so opening dozens of symbols cannot
+    // spawn hundreds of simultaneous Alpaca/Yahoo requests or flood the
+    // main-thread callback queue.
+    quote_dispatch_accum_ += dt;
+    if (quote_dispatch_accum_ >= 0.25) {
+        quote_dispatch_accum_ = 0.0;
+        dispatchNextQuoteRequest();
+    }
+
     live_tick_accum_ += dt;
     if (live_tick_accum_ >= 0.3) {
         live_tick_accum_ = 0;
         for (auto& [sym, s] : symbols_) {
+            if (s.has_live_alpaca_quote) s.live_alpaca_ticker.tick();
             if (!s.has_quote) continue;
             double px = s.ticker.tick();
             double displayed_price = px;
@@ -492,9 +666,25 @@ void UiApp::tick(double dt) {
     }
 
     quote_poll_accum_ += dt;
-    if (quote_poll_accum_ >= 15.0) {
+    // Remote brokers display the REAL anchor quote (positionMarkPrice()),
+    // not the local ticker's animated random walk -- that number only
+    // changes when this poll actually refreshes it, so a 15s cadence
+    // (fine for the simulated/animated local-mode display) made every
+    // remote-broker price look frozen for up to 15s at a time, far
+    // longer than the real market actually sits still. 3s is still
+    // gentle on Alpaca's real/paper API (no meaningful rate-limit
+    // concern at this volume) and makes the displayed price change
+    // roughly as often as the real market does.
+    double quotePollIntervalSec = activeBrokerIsRemote() ? 3.0 : 15.0;
+    if (quote_poll_accum_ >= quotePollIntervalSec) {
         quote_poll_accum_ = 0;
         for (auto& [sym, s] : symbols_) requestQuote(sym, false);
+    }
+
+    live_alpaca_poll_accum_ += dt;
+    if (live_alpaca_poll_accum_ >= 3.0) {
+        live_alpaca_poll_accum_ = 0;
+        pollLiveAlpacaQuotes();
     }
 
     equity_sample_accum_ += dt;
@@ -522,10 +712,18 @@ void UiApp::tick(double dt) {
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
-                double evaluation_price = it->second;
-                if (activeBrokerIsRemote()) {
-                    if (!market_cache_.isTradable(sym)) continue; // fresh-anchor gate only -- do NOT overwrite evaluation_price with the stale anchor quote; the live/current price is what the bot must act on
-                }
+                double evaluation_price = strategyEvaluationPrice(sym, it->second);
+                // No isTradable() skip here -- AutoTraderBot::evaluate()
+                // already has its OWN internal dataStale handling that
+                // correctly allows exits (profit-lock, panic, etc.)
+                // while only blocking NEW entries on stale data (see its
+                // own "Phase 3 safety requirement" comment). This outer
+                // gate used to additionally skip calling evaluate() at
+                // all when stale, which silently blocked EVERY exit
+                // check too, not just new entries -- confirmed live:
+                // APP sat at +$5.80 unrealized on Alpaca Paper, well
+                // above the $0.50 profit-lock threshold, and never sold
+                // because evaluate() was never even reached for it.
                 bot_.evaluate(sym, evaluation_price);
             }
         } else if (active_strategy_ == ActiveStrategy::Classic && classic_bot_) {
@@ -533,7 +731,7 @@ void UiApp::tick(double dt) {
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
-                double evaluation_price = it->second;
+                double evaluation_price = strategyEvaluationPrice(sym, it->second);
                 if (activeBrokerIsRemote()) {
                     // LiveTicker is intentionally synthetic between quote
                     // polls. It is fine for the chart, but a synthetic
@@ -547,7 +745,7 @@ void UiApp::tick(double dt) {
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
-                double evaluation_price = it->second;
+                double evaluation_price = strategyEvaluationPrice(sym, it->second);
                 if (activeBrokerIsRemote()) {
                     if (!market_cache_.isTradable(sym)) continue; // fresh-anchor gate only -- do NOT overwrite evaluation_price with the stale anchor quote; the live/current price is what the bot must act on
                 }
@@ -559,10 +757,9 @@ void UiApp::tick(double dt) {
             for (auto& [sym, s] : symbols_) {
                 auto it = last_prices_.find(sym);
                 if (it == last_prices_.end()) continue;
-                double evaluation_price = it->second;
-                if (activeBrokerIsRemote()) {
-                    if (!market_cache_.isTradable(sym)) continue; // fresh-anchor gate only -- do NOT overwrite evaluation_price with the stale anchor quote; the live/current price is what the bot must act on
-                }
+                double evaluation_price = strategyEvaluationPrice(sym, it->second);
+                // See the ActiveStrategy::Original branch's comment --
+                // no isTradable() skip here either, same reasoning.
                 bot_.evaluate(sym, evaluation_price);
             }
         }
@@ -708,16 +905,31 @@ void UiApp::draw() {
         for (auto& [sym, s] : symbols_) {
             ImGui::PushID(sym.c_str());
             bool selected = !show_dashboard_ && selected_symbol_ == sym;
-            if (wrapButton(sym.c_str(), selected)) {
-                show_dashboard_ = false;
-                selected_symbol_ = sym;
-            }
-            ImGui::SameLine(0, 2);
-            if (ImGui::SmallButton("x")) {
-                toErase = sym;
-                used += ImGui::CalcTextSize("x").x;
-            } else {
-                used += ImGui::CalcTextSize("x").x + ImGui::GetStyle().ItemSpacing.x * 2;
+            // Single combined "SYMBOL  x" button/tab instead of a
+            // select-button + separate close-button pair -- reads as
+            // one pill-shaped tab rather than two side-by-side
+            // controls. The x's on-screen position is measured so a
+            // click landing on it closes the tab; anywhere else on the
+            // same button selects it.
+            std::string label = sym + "  \xC3\x97"; // U+00D7 MULTIPLICATION SIGN
+            bool clicked = wrapButton(label.c_str(), selected);
+            if (clicked) {
+                // The button's own rect is only known after wrapButton()
+                // actually places it (which row/column it landed on
+                // isn't predictable beforehand), so measure the click
+                // against ImGui::GetItemRectMin() right after, not a
+                // pre-call cursor guess.
+                ImVec2 mouse = ImGui::GetIO().MousePos;
+                ImVec2 symSize = ImGui::CalcTextSize(sym.c_str());
+                ImVec2 btnMin = ImGui::GetItemRectMin();
+                float xDividerScreenX = btnMin.x + ImGui::GetStyle().FramePadding.x + symSize.x +
+                                       ImGui::CalcTextSize("  ").x;
+                if (mouse.x >= xDividerScreenX) {
+                    toErase = sym;
+                } else {
+                    show_dashboard_ = false;
+                    selected_symbol_ = sym;
+                }
             }
             ImGui::PopID();
         }
@@ -1049,8 +1261,15 @@ void UiApp::drawDashboard() {
     else drawBotPanel();
 
     Account& a = broker_->acct();
-    double mv = broker_->marketValue(last_prices_);
-    double unreal = broker_->totalUnrealized(last_prices_);
+    std::map<std::string, double> markPrices = last_prices_;
+    for (auto& [sym, pos] : a.positions) {
+        if (pos.shares == 0) continue;
+        auto it = last_prices_.find(sym);
+        double fallback = it != last_prices_.end() ? it->second : pos.avg_price;
+        markPrices[sym] = positionMarkPrice(sym, fallback);
+    }
+    double mv = broker_->marketValue(markPrices);
+    double unreal = broker_->totalUnrealized(markPrices);
     double equity = a.cash + mv;
 
     ImGui::Columns(4, nullptr, false);
@@ -1067,15 +1286,17 @@ void UiApp::drawDashboard() {
 
     ImGui::Text("Profit Timeline");
     drawEquityChart(160.0f);
+    drawAvgProfitRates();
     ImGui::Separator();
 
     ImGui::Text("Open Orders");
-    if (ImGui::BeginTable("orders", 9, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+    if (ImGui::BeginTable("orders", 11, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("Symbol"); ImGui::TableSetupColumn("Side");
         ImGui::TableSetupColumn("Shares"); ImGui::TableSetupColumn("Cap");
-        ImGui::TableSetupColumn("Live"); ImGui::TableSetupColumn("Bid");
-        ImGui::TableSetupColumn("Ask"); ImGui::TableSetupColumn("Status");
-        ImGui::TableSetupColumn("Note");
+        ImGui::TableSetupColumn("Live"); ImGui::TableSetupColumn("Alpaca Live");
+        ImGui::TableSetupColumn("Real Ask/Bid");
+        ImGui::TableSetupColumn("Bid"); ImGui::TableSetupColumn("Ask");
+        ImGui::TableSetupColumn("Status"); ImGui::TableSetupColumn("Note");
         ImGui::TableHeadersRow();
         for (auto& o : a.orders) {
             if (o.status != "OPEN" && o.status != "PENDING_PARENT") continue;
@@ -1089,7 +1310,51 @@ void UiApp::drawDashboard() {
             else ImGui::TextDisabled("MKT"); // true market order (e.g. forced exit) -- 0.00 would misread as a broken cap
             ImGui::TableNextColumn();
             auto it = last_prices_.find(o.symbol);
-            ImGui::Text("%.2f", it != last_prices_.end() ? it->second : 0.0);
+            double live = it != last_prices_.end() ? it->second : 0.0;
+            // Smoothly-animated ticker value, not the flat real anchor --
+            // positionMarkPrice() only changes once per quote poll (every
+            // 3-15s depending on broker), which looked frozen in this
+            // column. Trading decisions elsewhere still use the real
+            // anchor; this is purely cosmetic, same value the symbol
+            // tab's headline price already animates with.
+            ImGui::Text("%.2f", live > 0.0 ? live : positionMarkPrice(o.symbol, live));
+
+            // Alpaca Live: independent of whichever broker is active --
+            // always the real live-Alpaca price, animated the same
+            // smooth way as the symbol tab's own "Alpaca Live" readout
+            // (see drawSymbolTab()), fed by the same background poll.
+            ImGui::TableNextColumn();
+            {
+                auto symIt = symbols_.find(o.symbol);
+                if (symIt != symbols_.end() && symIt->second.has_live_alpaca_quote) {
+                    ImGui::Text("%.2f", symIt->second.live_alpaca_ticker.price);
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+            }
+
+            Quote anchor;
+            bool haveBidAsk = market_cache_.anchorQuote(o.symbol, anchor) && anchor.has_bid_ask;
+            // The REAL Alpaca provider quote -- a BUY only fills against
+            // the real ask, a SELL only against the real bid, and
+            // neither the animated "Live" column nor the synthetic
+            // Bid/Ask columns below are that number (confirmed live:
+            // DJT showed Cap == Live with the order still unfilled --
+            // "Live" there is purely cosmetic and proves nothing about
+            // fill-ability). Shows the side-relevant real price (ask
+            // for a BUY order, bid for a SELL order) so Cap can actually
+            // be judged against what decides whether it fills. "(est.)"
+            // matches anchor.bid_ask_estimated -- Alpaca's free IEX feed
+            // can return a missing/absurd real quote for a thin symbol,
+            // in which case this number isn't trustworthy either.
+            ImGui::TableNextColumn();
+            if (haveBidAsk) {
+                double realPrice = o.side == "BUY" ? anchor.ask : anchor.bid;
+                if (anchor.bid_ask_estimated) ImGui::Text("%.2f (est.)", realPrice);
+                else ImGui::Text("%.2f", realPrice);
+            } else {
+                ImGui::TextDisabled("-");
+            }
             // Bid = 120s low + small offset, Ask = raw 5-min high (see
             // requestQuote()'s comment) -- deliberately not Alpaca's
             // raw provider quote, which on its free IEX feed can be
@@ -1099,8 +1364,6 @@ void UiApp::drawDashboard() {
             // $471.05 essentially at a $470.94 buy cap, yet the order
             // correctly never filled) -- so these columns show what the
             // strategy is actually targeting instead.
-            Quote anchor;
-            bool haveBidAsk = market_cache_.anchorQuote(o.symbol, anchor) && anchor.has_bid_ask;
             ImGui::TableNextColumn();
             if (haveBidAsk) ImGui::Text("%.2f", anchor.bid);
             else ImGui::TextDisabled("-");
@@ -1185,12 +1448,17 @@ void UiApp::drawDashboard() {
                             }
                         }
                         auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
+                        auto* alpacaV2 = alpaca ? nullptr : dynamic_cast<AlpacaV2Broker*>(broker_);
                         if (alreadyPending) {
                             bot_.log.push_front("MANUAL SELL " + sym +
                                                ": already have a resting sell order -- "
                                                "waiting for it to fill instead of replacing it");
                         } else if (alpaca) {
                             alpaca->submitMarketSell(sym, pos.shares, "manual sell now");
+                            bot_.log.push_front("MANUAL SELL (market) " +
+                                               std::to_string(pos.shares) + " " + sym);
+                        } else if (alpacaV2) {
+                            alpacaV2->submitMarketSell(sym, pos.shares, "manual sell now");
                             bot_.log.push_front("MANUAL SELL (market) " +
                                                std::to_string(pos.shares) + " " + sym);
                         } else {
@@ -1239,6 +1507,7 @@ void UiApp::drawDashboard() {
             ImGui::TableNextColumn(); ImGui::Text("%.2f", pos.avg_price);
             auto it = last_prices_.find(sym);
             double last = it != last_prices_.end() ? it->second : 0.0;
+            last = positionMarkPrice(sym, last);
             ImGui::TableNextColumn(); ImGui::Text("%.2f", last);
 
             // The resting autobot SELL order's limit price for this
@@ -1448,11 +1717,17 @@ void UiApp::drawPriceChart(const SymbolState& s, float height) {
         dl->AddLine(p0, p1, IM_COL32(79, 140, 255, 255), 1.8f);
     }
 
+    // Target lines: red for the resting BUY (the lowball entry price in
+    // a swing-range trend), green for the resting SELL (the swing-high
+    // to follow/exit at) -- this is the opposite color mapping from a
+    // plain buy=green/sell=red convention, chosen specifically to match
+    // "red marks the low you're buying into, green marks the high
+    // you're chasing out at."
     for (auto& o : broker_->acct().orders) {
         if (o.symbol != s.symbol) continue;
         if (o.status != "OPEN" && o.status != "PENDING_PARENT") continue;
         float y = origin.y + size.y - (float)((o.limit_price - lo) / (hi - lo)) * size.y;
-        ImU32 col = o.side == "BUY" ? IM_COL32(38, 194, 129, 180) : IM_COL32(255, 92, 108, 180);
+        ImU32 col = o.side == "BUY" ? IM_COL32(255, 92, 108, 180) : IM_COL32(38, 194, 129, 180);
         dl->AddLine(ImVec2(origin.x, y), ImVec2(origin.x + size.x, y), col, 1.0f);
     }
 
@@ -1479,6 +1754,15 @@ void UiApp::drawPriceChart(const SymbolState& s, float height) {
             bool isBuy = o.side == "BUY";
             ImU32 col = isBuy ? IM_COL32(38, 194, 129, 255) : IM_COL32(255, 92, 108, 255);
             float r = 5.0f;
+
+            // Darker tick mark directly on the price line at the exact
+            // fill point, separate from the triangle below -- a short
+            // vertical dash in a darker shade of the same buy/sell
+            // color, so the precise transaction point is visible even
+            // when zoomed out or when triangles overlap each other.
+            ImU32 tickCol = isBuy ? IM_COL32(22, 115, 77, 255) : IM_COL32(153, 55, 65, 255);
+            dl->AddLine(ImVec2(p.x, p.y - 9.0f), ImVec2(p.x, p.y + 9.0f), tickCol, 2.5f);
+
             if (isBuy) {
                 // upward triangle
                 dl->AddTriangleFilled(ImVec2(p.x, p.y - r),
@@ -1522,13 +1806,17 @@ void UiApp::refreshBidAskFromHistory() {
         if (any120 || any300) {
             Quote existing;
             double bid = 0.0, ask = 0.0;
+            bool hasExecutableQuote = market_cache_.anchorQuote(symbol, existing) &&
+                                      existing.has_bid_ask &&
+                                      !existing.bid_ask_estimated;
+            if (hasExecutableQuote) continue;
             if (market_cache_.anchorQuote(symbol, existing)) {
                 bid = existing.bid;
                 ask = existing.ask;
             }
             if (any120) bid = low120 * 1.001; // small offset above the 120s low
             if (any300) ask = high300;        // raw 5-min high, no offset
-            market_cache_.updateBidAsk(symbol, bid, ask);
+            market_cache_.updateBidAsk(symbol, bid, ask, true);
         }
     }
 }
@@ -1539,7 +1827,8 @@ void UiApp::sampleEquity() {
     for (auto& [sym, pos] : a.positions) {
         if (pos.shares == 0) continue;
         auto it = last_prices_.find(sym);
-        prices[sym] = it != last_prices_.end() ? it->second : pos.avg_price;
+        double fallback = it != last_prices_.end() ? it->second : pos.avg_price;
+        prices[sym] = positionMarkPrice(sym, fallback);
     }
     EquitySamplePoint sample;
     sample.ts = std::chrono::duration<double>(
@@ -1610,6 +1899,52 @@ void UiApp::drawEquityChart(float height) {
     dl->AddText(ImVec2(origin.x + 8, origin.y + 22), IM_COL32(255, 176, 59, 255), buf);
 }
 
+void UiApp::drawAvgProfitRates() {
+    if (equity_history_.size() < 2) {
+        ImGui::TextDisabled("Avg profit rate: gathering data...");
+        return;
+    }
+    double now = equity_history_.back().ts;
+    double nowEquity = equity_history_.back().equity;
+
+    // Finds the oldest sample within `windowSec` of now (or the very
+    // first sample if the whole history is shorter than the window),
+    // and reports the average $/window-unit rate implied by the
+    // equity change since then. Equity already includes unrealized
+    // P&L (cash + positions), not just realized gains, per explicit
+    // request.
+    // Extrapolating a short observed window out to a full day can
+    // massively amplify a tiny blip (confirmed live: a one-time
+    // realized_pnl formula correction read as a multi-hundred-
+    // thousand-dollar-per-minute "profit rate"). Require at least 25%
+    // of the target window to have actually elapsed before trusting
+    // the extrapolation at all; otherwise report "not enough history"
+    // rather than a wildly inflated number for that window specifically.
+    auto drawRate = [&](const char* suffix, double windowSec) {
+        double cutoff = now - windowSec;
+        const EquitySamplePoint* oldest = &equity_history_.front();
+        for (auto& p : equity_history_) {
+            if (p.ts >= cutoff) { oldest = &p; break; }
+        }
+        double elapsed = now - oldest->ts;
+        if (elapsed < windowSec * 0.25) {
+            ImGui::TextDisabled("--%s", suffix);
+            return;
+        }
+        double change = nowEquity - oldest->equity;
+        double rate = change / elapsed * windowSec;
+        ImGui::TextColored(rate >= 0 ? Theme::Up : Theme::Down, "%+.2f%s", rate, suffix);
+    };
+
+    ImGui::TextDisabled("Avg profit rate (equity incl. unrealized):");
+    ImGui::SameLine();
+    drawRate("/min", 60.0);
+    ImGui::SameLine();
+    drawRate("/hr", 3600.0);
+    ImGui::SameLine();
+    drawRate("/day", 86400.0);
+}
+
 void UiApp::drawHistoryChart(const std::vector<Bar>& bars, const char* label, float height) {
     ImVec2 avail = ImGui::GetContentRegionAvail();
     ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -1639,11 +1974,48 @@ void UiApp::drawHistoryChart(const std::vector<Bar>& bars, const char* label, fl
 void UiApp::drawSymbolTab(SymbolState& s) {
     ImGui::Text("%s", s.symbol.c_str());
     ImGui::SameLine();
-    ImGui::TextColored(Theme::Up, "$%.2f", s.ticker.price);
+    // Display-only: the animated ticker price, not the flat real anchor
+    // positionMarkPrice() would otherwise return for a remote broker.
+    // That function's "use the real price, not a cosmetic random walk"
+    // restriction exists for STRATEGY DECISIONS (buy/sell triggers,
+    // unrealized P/L math) -- see its own comment -- not for what the
+    // symbol tab's headline number looks like. The ticker is already
+    // re-anchored to the real Alpaca price every ~3s (see
+    // fetchQuoteInBackground's quote-poll cadence), so this still
+    // tracks the real market, it just moves smoothly between those
+    // real refreshes instead of sitting pinned and flat for seconds at
+    // a time. Change/% computed from the SAME displayed price against
+    // the ticker's real prev_close, so the two numbers always agree
+    // with each other (previously chg/pct used s.ticker's animated
+    // price while the headline number used the flat real anchor --
+    // confirmed live as a double bug: change showed 0.00%/+0.00 for
+    // every Alpaca symbol since prev_close was itself being reset to
+    // the current price on every poll that passed change=0.0).
+    // Read the already-ticked value (UiApp::tick() advances s.ticker
+    // once per 0.3s on the update loop) -- calling tick() again here
+    // would double-advance the random walk on every DRAW frame instead
+    // of once per update tick, and skip that loop's own prices[]/
+    // live_ticks[] bookkeeping for this sample.
+    double displayedPrice = s.ticker.price;
+    ImGui::TextColored(Theme::Up, "$%.2f", displayedPrice);
     ImGui::SameLine();
-    double chg = s.ticker.changeVal(), pct = s.ticker.pct();
+    double chg = s.ticker.prev_close > 0.0 ? displayedPrice - s.ticker.prev_close : 0.0;
+    double pct = s.ticker.prev_close > 0.0 ? chg / s.ticker.prev_close * 100.0 : 0.0;
     ImGui::TextColored(chg >= 0 ? Theme::Up : Theme::Down,
                        "%+.2f (%+.2f%%)", chg, pct);
+
+    // Alpaca Live: independent of whichever broker is active in the
+    // dropdown -- always shows live Alpaca's own real price, animated
+    // the same smooth way as the main "Live" price above. Only appears
+    // once a live-Alpaca quote fetcher is actually wired (main.cpp does
+    // this only when live credentials are configured) and at least one
+    // real quote has come back for this symbol.
+    if (s.has_live_alpaca_quote) {
+        ImGui::SameLine(0, 16);
+        ImGui::TextDisabled("Alpaca Live:");
+        ImGui::SameLine();
+        ImGui::TextColored(Theme::Up, "$%.2f", s.live_alpaca_ticker.price);
+    }
 
     // Phase 3 requirement: the UI must clearly identify what kind of
     // data is being displayed, and flag staleness visibly rather than
@@ -1674,6 +2046,8 @@ void UiApp::drawSymbolTab(SymbolState& s) {
         Theme::hint("No quote received yet for this symbol.");
     }
 
+    drawAvgProfitRates();
+
     // Live strategy/account panel: what the bot currently sees for
     // this symbol and what it's actually holding, refreshed every
     // frame — not just on the Dashboard tab.
@@ -1682,10 +2056,10 @@ void UiApp::drawSymbolTab(SymbolState& s) {
     Position pos = broker_->position(s.symbol);
 
     if (pos.shares > 0) {
-        double mv = pos.shares * s.ticker.price;
-        double unreal = (s.ticker.price - pos.avg_price) * pos.shares;
+        double mv = pos.shares * displayedPrice;
+        double unreal = (displayedPrice - pos.avg_price) * pos.shares;
         double unrealPct = pos.avg_price != 0
-            ? (s.ticker.price - pos.avg_price) / pos.avg_price * 100.0 : 0.0;
+            ? (displayedPrice - pos.avg_price) / pos.avg_price * 100.0 : 0.0;
         ImGui::Text("Position: %d sh @ $%.2f avg  (mkt value $%.2f)",
                    pos.shares, pos.avg_price, mv);
         ImGui::SameLine();
@@ -1700,7 +2074,7 @@ void UiApp::drawSymbolTab(SymbolState& s) {
                 double priceNeeded = pos.avg_price + bot_.profit_lock_dollars / pos.shares;
                 ImGui::Text("Projected: needs $%.2f (+%.2f%% from here) to hit "
                            "profit-lock", priceNeeded,
-                           (priceNeeded - s.ticker.price) / s.ticker.price * 100.0);
+                           (priceNeeded - displayedPrice) / displayedPrice * 100.0);
             }
         }
     } else {
@@ -1771,6 +2145,31 @@ void UiApp::drawSymbolTab(SymbolState& s) {
 
     if (ImGui::CollapsingHeader("Price History")) {
         if (ImGui::BeginTabBar("history_tabs")) {
+            if (ImGui::BeginTabItem("20 Week")) {
+                // Same ~20-week window the bot's own trend
+                // classification (confirmedUptrend/confirmedDowntrend)
+                // uses, rendered as a real mini chart rather than just
+                // the up/down/flat label -- "5mo"/"1wk" bars give ~20
+                // weekly points, reusing history_bars()/drawHistoryChart
+                // instead of weekly_bars() (which returns raw closes,
+                // not Bar objects, and isn't a fit for this chart func).
+                if (!s.history_20wk_loaded && !s.history_20wk_loading) {
+                    s.history_20wk_loading = true;
+                    std::thread([this, sym = s.symbol]() {
+                        std::vector<Bar> bars;
+                        try { bars = market_.history_bars(sym, "5mo", "1wk"); } catch (...) {}
+                        postToMainThread([this, sym, bars]() {
+                            auto it = symbols_.find(sym);
+                            if (it == symbols_.end()) return;
+                            it->second.history_20wk = bars;
+                            it->second.history_20wk_loaded = true;
+                            it->second.history_20wk_loading = false;
+                        });
+                    }).detach();
+                }
+                drawHistoryChart(s.history_20wk, "20wk_chart", 240);
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("1 Year")) {
                 if (!s.history_1y_loaded && !s.history_1y_loading) {
                     s.history_1y_loading = true;

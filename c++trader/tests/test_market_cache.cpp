@@ -99,3 +99,21 @@ TEST(re_anchoring_resets_staleness) {
     cache.updateAnchor("AAPL", liveQuoteAt("AAPL", 101.0, nowTs()));
     ASSERT_FALSE(cache.isStale("AAPL"));
 }
+
+TEST(executable_bid_ask_is_not_replaced_by_derived_history_estimate) {
+    MarketCache cache(90.0);
+    Quote q = liveQuoteAt("RBLX", 64.53, nowTs());
+    q.bid = 64.50;
+    q.ask = 64.55;
+    q.has_bid_ask = true;
+    q.bid_ask_estimated = false;
+    cache.updateAnchor("RBLX", q);
+
+    cache.updateBidAsk("RBLX", 64.20, 64.80, true);
+    Quote out;
+    ASSERT_TRUE(cache.anchorQuote("RBLX", out));
+    ASSERT_NEAR(out.bid, 64.50, 0.001);
+    ASSERT_NEAR(out.ask, 64.55, 0.001);
+    ASSERT_TRUE(out.has_bid_ask);
+    ASSERT_FALSE(out.bid_ask_estimated);
+}

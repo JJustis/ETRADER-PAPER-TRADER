@@ -56,6 +56,18 @@ public:
     void loadAccount();
     bool isReady() const { return account_loaded_; }
 
+    // Separated out of loadAccount() so it can run on a background
+    // thread -- a full FIFO replay of Alpaca's fill history (to give
+    // every restored trade a correct real pnl, not the "+0.00"
+    // placeholder a lazier version of this left behind) means
+    // paginating through hundreds-to-thousands of fills, which made
+    // the whole app visibly hang for 10-20+ seconds on startup when it
+    // ran synchronously inside loadAccount() before the window even
+    // appeared. Safe to call once loadAccount() has returned (needs
+    // account_loaded_/current_ set); merges its results into the same
+    // Account loadAccount() already set up.
+    void loadHistoricalFillsInBackground();
+
     // --- BrokerInterface --------------------------------------------
     Account& addAccount(const std::string& name, double cash) override;
     void setCurrent(const std::string& name) override;
@@ -118,6 +130,23 @@ public:
     // thread reason.
     std::string fetchPositionsJson();
     bool applyPositionUpdates(const std::string& positionsJsonBody);
+
+    // Same problem as positions above, but for cash/realized_pnl:
+    // these were only ever updated incrementally, inside
+    // applyOrderUpdates(), for fills on orders THIS local mirror
+    // already knew about (`if (!local) continue;` skips anything
+    // else). Any fill that happened while the app was killed/
+    // restarted -- which happens often during active development --
+    // is real on Alpaca's side but invisible to that incremental path,
+    // so local cash/realized_pnl silently drift further from Alpaca's
+    // truth with every restart (confirmed live: local mirror showed
+    // $99,778.85 account value / $16,791.34 realized P&L while
+    // Alpaca's own /account reported $92,604.09 equity). Re-fetching
+    // and overwriting cash/equity directly from Alpaca on every poll
+    // makes this drift structurally impossible instead of chasing each
+    // new incremental-accounting edge case.
+    std::string fetchAccountJson();
+    bool applyAccountUpdate(const std::string& accountJsonBody);
 
     int panicClose(const std::map<std::string, double>& prices,
                    bool cancel_first = true) override;
@@ -182,6 +211,15 @@ private:
 
     std::map<std::string, Account> accounts_;
     std::string current_;
+
+    // Session-relative Realized P/L: set once by loadAccount()'s single
+    // consistent synchronous snapshot (before any background polling/
+    // reconciliation starts), then subtracted from the all-time figure
+    // so the UI shows "gain since this session started" instead of
+    // "gain since starting_cash was first recorded" (which could be
+    // weeks of history, not what a user glancing at the number right
+    // now wants to know).
+    double session_baseline_realized_pnl_ = 0.0;
 
     // Guards accounts_/current_ against concurrent access: the main
     // thread calls acct()/position()/etc. for display and new order

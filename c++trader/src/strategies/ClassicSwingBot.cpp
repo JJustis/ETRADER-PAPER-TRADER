@@ -14,8 +14,10 @@ double nowTs() {
 }
 std::string hhmmss() {
     auto t = std::time(nullptr);
+    struct tm tmResult;
+    localtime_r(&t, &tmResult);
     char buf[16];
-    std::strftime(buf, sizeof(buf), "%H:%M:%S", std::localtime(&t));
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", &tmResult);
     return buf;
 }
 std::string toLower(std::string s) {

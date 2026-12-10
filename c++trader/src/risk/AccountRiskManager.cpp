@@ -12,13 +12,23 @@ double nowTs() {
 long daysSinceEpochLocal() {
     std::time_t t = std::time(nullptr);
     std::tm tmv{};
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
     localtime_r(&t, &tmv);
+#endif
     // Days since epoch for the LOCAL calendar date (not UTC) — "today"
     // for a daily loss limit should match the trader's own day, not
     // reset at an arbitrary UTC midnight that might fall mid-session.
+    // timegm() is POSIX-only (MinGW lacks it); _mkgmtime is its MSVCRT
+    // equivalent, same semantics (interprets the tm as UTC, no DST).
     std::tm epoch{};
     epoch.tm_year = 70; epoch.tm_mon = 0; epoch.tm_mday = 1;
+#ifdef _WIN32
+    std::time_t epochT = _mkgmtime(&epoch);
+#else
     std::time_t epochT = timegm(&epoch);
+#endif
     std::tm localMidnight = tmv;
     localMidnight.tm_hour = 0; localMidnight.tm_min = 0; localMidnight.tm_sec = 0;
     std::time_t localMidnightT = mktime(&localMidnight);

@@ -135,6 +135,13 @@ public:
 
     std::deque<std::string> log; // newest first, capped
     std::function<void()> on_update;
+    // Set by main.cpp to UiApp::pollRemoteBrokerNow() -- lets a forced
+    // market sell (profit-lock, panic, etc.) get its fill confirmed
+    // immediately instead of waiting up to 5s for the next scheduled
+    // poll, closing the "paper trader applies instantly, Alpaca
+    // doesn't feel like it does" gap. nullptr-safe (no-ops if unset,
+    // e.g. in tests that construct AutoTraderBot without a UiApp).
+    std::function<void()> request_immediate_poll;
     std::function<void(const std::string&, bool select)> open_symbol_cb;
     std::function<std::set<std::string>()> open_symbols_cb;
 
@@ -194,12 +201,59 @@ private:
 
     std::map<std::string, double> last_trade_ts_;
     std::map<std::string, double> last_research_ts_;
+    // For remote brokers, the same anchor is evaluated many times while it
+    // remains fresh. Keep its provider timestamp so one quote cannot count
+    // as dozens of swing samples.
+    std::map<std::string, double> last_recorded_source_ts_;
     std::map<std::string, int> sentiment_score_;
     std::map<std::string, std::string> sentiment_headline_;
     std::map<std::string, std::set<std::string>> seen_headlines_;
     std::map<std::string, std::deque<std::pair<double,double>>> price_history_; // ts, price
     std::map<std::string, double> open_trade_ts_;
     std::map<std::string, double> open_trade_peak_; // highest price seen while holding
+
+    // App/process start time -- drives the "hold 10 min instead of 5
+    // if the program just started" grace period below, since a
+    // freshly-launched app's 5-min rolling window is itself still
+    // warming up and a position opened in that window deserves a
+    // little extra patience before the normal minimum hold applies.
+    double process_start_ts_;
+    static constexpr double kStartupGraceSec = 900.0; // 15 min "just started" window
+    static constexpr double kMinHoldSec = 300.0;       // 5 min normal minimum hold
+    static constexpr double kMinHoldStartupSec = 600.0; // 10 min during startup grace
+
+    // Penny-chase: if a resting BUY hasn't filled after a short wait,
+    // nudge its limit up by a cent at a time (capped at the current
+    // 5-min high so the chase can never turn into an overpay) instead
+    // of leaving it resting unreachable or jumping straight to the
+    // much-higher 120s-low fallback. Tracks the last time this symbol's
+    // buy order was nudged so nudges happen gradually, not every tick.
+    std::map<std::string, double> last_buy_nudge_ts_;
+    static constexpr double kBuyNudgeIntervalSec = 15.0;
+    static constexpr double kBuyNudgeStepDollars = 0.01;
+
+    // 5-day flat/near-breakeven trend override: if a symbol's last 5
+    // daily bars' highs/lows net out to flat or a loss of 0.1% or less,
+    // target whichever high price level actually RECURRED (appeared on
+    // more than one of those days) instead of the normal 5-min rolling
+    // high, and extend the max hold to 28 hours so the position can
+    // wait for that level to reappear the next trading day. Cached per
+    // symbol alongside a timestamp so this isn't refetched every tick.
+    struct FlatTrendInfo {
+        bool computed = false;
+        bool is_flat = false;        // true if the 5-day net change qualifies
+        double recurring_high = 0.0; // 0 if no level actually recurred
+        double computed_ts = 0.0;
+    };
+    std::map<std::string, FlatTrendInfo> flat_trend_cache_;
+    static constexpr double kFlatTrendRefreshSec = 3600.0; // recheck hourly
+    static constexpr double kFlatTrendMaxNetPct = 0.1;
+    static constexpr double kFlatTrendMaxHoldSec = 28.0 * 3600.0; // 28 hours
+    // Returns a COPY (not a reference) -- the real value is refreshed
+    // asynchronously on a background thread and written back into
+    // flat_trend_cache_ under mu_, so a long-lived reference into the
+    // map here could be invalidated by that write from another thread.
+    FlatTrendInfo flatTrendSnapshot(const std::string& symbol);
     std::map<std::string, std::string> weekly_trend_; // "up"|"down"|"flat"
     std::map<std::string, double> weekly_trend_ts_;
     std::map<std::string, std::string> yearly_trend_; // "up"|"down"|"flat"
@@ -228,7 +282,8 @@ private:
     void research(const std::string& symbol); // spawns background thread
     void scoreHeadlines(const std::string& symbol, const std::vector<NewsItem>& items);
 
-    void recordPrice(const std::string& symbol, double price);
+    void recordPrice(const std::string& symbol, double price,
+                     double source_ts = 0.0);
     std::vector<double> windowedPrices(const std::string& symbol);
     bool swingRange(const std::string& symbol, double& low, double& high);
     bool swingAverage(const std::string& symbol, double& avg);

@@ -1,5 +1,6 @@
 #include "autotrader_bot.h"
 #include "brokers/AlpacaBroker.h"
+#include "brokers/AlpacaV2Broker.h"
 #include "risk/RiskManager.h"
 #include <algorithm>
 #include <chrono>
@@ -16,8 +17,10 @@ double nowTs() {
 }
 std::string hhmmss() {
     auto t = std::time(nullptr);
+    struct tm tmResult;
+    localtime_r(&t, &tmResult);
     char buf[16];
-    std::strftime(buf, sizeof(buf), "%H:%M:%S", std::localtime(&t));
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", &tmResult);
     return buf;
 }
 std::string toLower(std::string s) {
@@ -45,7 +48,7 @@ AutoTraderBot::AutoTraderBot(BrokerInterface& broker, MarketData& market,
                             MarketCache& market_cache, DecisionManager& decisions,
                             AccountRiskManager& risk)
     : broker_(&broker), market_(market), market_cache_(market_cache),
-      decisions_(decisions), risk_(risk) {}
+      decisions_(decisions), risk_(risk), process_start_ts_(nowTs()) {}
 
 void AutoTraderBot::setBroker(BrokerInterface& broker) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -178,8 +181,14 @@ void AutoTraderBot::scoreHeadlines(const std::string& symbol,
     note(msg);
 }
 
-void AutoTraderBot::recordPrice(const std::string& symbol, double price) {
+void AutoTraderBot::recordPrice(const std::string& symbol, double price,
+                                double source_ts) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (source_ts > 0.0) {
+        auto it = last_recorded_source_ts_.find(symbol);
+        if (it != last_recorded_source_ts_.end() && source_ts <= it->second) return;
+        last_recorded_source_ts_[symbol] = source_ts;
+    }
     auto& hist = price_history_[symbol];
     double now = nowTs();
     hist.emplace_back(now, price);
@@ -197,15 +206,12 @@ std::vector<double> AutoTraderBot::windowedPrices(const std::string& symbol) {
     return out;
 }
 
-// Minimum fresh-anchored samples required before swing/120s stats are
-// trusted. Used to be 5 regardless of source, back when every 0.5s
-// tick (including unpinned simulated ones) counted — now that
-// recordPrice() only runs on fresh-anchored ticks (real quotes arrive
-// every ~15s), a 5-sample floor meant waiting most of a 5-minute
-// window before the first buy could even be attempted. 3 is still
-// enough for a meaningful min/max/average without that cold-start
-// delay.
-constexpr size_t kMinSwingSamples = 3;
+// Minimum distinct samples required before swing/120s stats are trusted.
+// Remote Alpaca evaluation runs every 0.5s, but the provider anchor only
+// changes roughly every 15s; counting duplicate anchors made three samples
+// arrive in 1.5s and treated the current price as a valid low. Five distinct
+// quotes gives the low/high/average a real warm-up window before an entry.
+constexpr size_t kMinSwingSamples = 5;
 
 bool AutoTraderBot::swingRange(const std::string& symbol, double& low, double& high) {
     auto window = windowedPrices(symbol);
@@ -237,6 +243,66 @@ const AutoTraderBot::SwingSnapshot& AutoTraderBot::cachedSwingSnapshot(const std
     if (snap.has_avg) snap.avg = avg;
     snap.computed_ts = now;
     return snap;
+}
+
+AutoTraderBot::FlatTrendInfo AutoTraderBot::flatTrendSnapshot(const std::string& symbol) {
+    double now = nowTs();
+    FlatTrendInfo info;
+    bool needsFetch = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        info = flat_trend_cache_[symbol]; // default-constructed (computed=false) on first use
+        if (!info.computed || (now - info.computed_ts) >= kFlatTrendRefreshSec) {
+            needsFetch = true;
+            // Mark computed_ts now (even though the real fetch is
+            // async) so a stale/in-flight symbol doesn't spawn a new
+            // fetch thread every single tick while the first one is
+            // still running.
+            flat_trend_cache_[symbol].computed_ts = now;
+        }
+    }
+    if (!needsFetch) return info;
+
+    std::thread([this, symbol]() {
+        std::vector<Bar> bars;
+        try {
+            bars = market_.history_bars(symbol, "5d", "1d");
+        } catch (...) {
+            return; // leave the cache as-is, retry on the next refresh window
+        }
+        if (bars.size() < 3) return; // not enough real days to judge a 5-day trend
+
+        double firstOpen = bars.front().o;
+        double lastClose = bars.back().c;
+        double netPct = firstOpen != 0 ? (lastClose - firstOpen) / firstOpen * 100.0 : 0.0;
+        bool isFlat = std::abs(netPct) <= kFlatTrendMaxNetPct;
+
+        // A "recurring" high is a price level (rounded to the cent)
+        // that appears as the day's high on more than one of the last
+        // 5 days -- a level the stock has demonstrably revisited, not
+        // just today's single best print, which is the whole point of
+        // waiting up to 28h for it to come back around again.
+        double recurringHigh = 0.0;
+        if (isFlat) {
+            std::map<double, int> highCounts;
+            for (auto& b : bars) {
+                double rounded = std::round(b.h * 100.0) / 100.0;
+                highCounts[rounded]++;
+            }
+            for (auto& [price, count] : highCounts) {
+                if (count >= 2 && price > recurringHigh) recurringHigh = price;
+            }
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        FlatTrendInfo& cached = flat_trend_cache_[symbol];
+        cached.computed = true;
+        cached.is_flat = isFlat;
+        cached.recurring_high = recurringHigh;
+        cached.computed_ts = nowTs();
+    }).detach();
+
+    return info;
 }
 
 double AutoTraderBot::recentMomentumPct(const std::string& symbol, double lookback_sec) {
@@ -299,6 +365,14 @@ void AutoTraderBot::maybeInstantBuyOnDip(const std::string& symbol, double live_
     fillPrice = std::min(existing->limit_price,
                          std::round(fillPrice * 100.0) / 100.0);
     int shares = existing->shares;
+    // Captured BEFORE cancel()/submitLimit() below -- submitLimit()
+    // does a.orders.push_back(), which can reallocate the vector and
+    // invalidate every Order* any caller is still holding into it,
+    // including this one. Reading existing->limit_price in the log
+    // message AFTER that call was a real use-after-free (confirmed
+    // live: a segfault at a suspiciously small address, the classic
+    // signature of a dangling-pointer-plus-member-offset dereference).
+    double originalCap = existing->limit_price;
 
     try {
         broker_->cancel(existing->id);
@@ -308,7 +382,7 @@ void AutoTraderBot::maybeInstantBuyOnDip(const std::string& symbol, double live_
         char buf[200];
         std::snprintf(buf, sizeof(buf),
             "INSTANT BUY %d %s @ $%.2f (30s low $%.2f, current ask $%.2f, cap $%.2f)",
-            shares, symbol.c_str(), fillPrice, low30, live_price, existing->limit_price);
+            shares, symbol.c_str(), fillPrice, low30, live_price, originalCap);
         note(buf);
     } catch (const std::exception& e) {
         note("INSTANT BUY failed " + symbol + ": " + e.what());
@@ -338,6 +412,10 @@ void AutoTraderBot::maybeInstantSellOnRise(const std::string& symbol, double liv
     fillPrice = std::max(existing->limit_price,
                          std::round(fillPrice * 100.0) / 100.0);
     int shares = existing->shares;
+    // Same use-after-free fix as maybeInstantBuyOnDip -- captured
+    // before cancel()/submitLimit() can reallocate a.orders and
+    // invalidate this pointer.
+    double originalLimit = existing->limit_price;
 
     try {
         broker_->cancel(existing->id);
@@ -347,7 +425,7 @@ void AutoTraderBot::maybeInstantSellOnRise(const std::string& symbol, double liv
         char buf[200];
         std::snprintf(buf, sizeof(buf),
             "INSTANT SELL %d %s @ $%.2f (highest in last 30s, live $%.2f reached limit $%.2f)",
-            shares, symbol.c_str(), fillPrice, live_price, existing->limit_price);
+            shares, symbol.c_str(), fillPrice, live_price, originalLimit);
         note(buf);
     } catch (const std::exception& e) {
         note("INSTANT SELL failed " + symbol + ": " + e.what());
@@ -660,6 +738,36 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
     }
     double cap = std::round(target * 100.0) / 100.0;
 
+    // Penny-chase: a resting BUY that hasn't filled gets nudged up a
+    // cent at a time every kBuyNudgeIntervalSec, instead of sitting
+    // unreachable for a full 300s before the much-bigger jump to the
+    // 120s low above. Capped at the current 5-min high (or 120s high
+    // if that's the only range known) so repeated nudges can never
+    // compound into an overpay -- "adjust the order to buy for a penny
+    // more each time" without ever chasing past the real recent range.
+    if (!useRelaxedFloor) {
+        Order* standing = nullptr;
+        if (standingAutobotOrder(symbol, "BUY", standing)) {
+            double lastNudge;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = last_buy_nudge_ts_.find(symbol);
+                lastNudge = it != last_buy_nudge_ts_.end() ? it->second : standing->created_ts;
+            }
+            double now = nowTs();
+            if (now - lastNudge >= kBuyNudgeIntervalSec &&
+                standing->limit_price >= cap - 0.001) {
+                double nudged = standing->limit_price + kBuyNudgeStepDollars;
+                double ceiling = have_high ? swing_high : (have120 ? high120 : nudged);
+                if (nudged <= ceiling) {
+                    cap = std::round(nudged * 100.0) / 100.0;
+                    std::lock_guard<std::mutex> lk(mu_);
+                    last_buy_nudge_ts_[symbol] = now;
+                }
+            }
+        }
+    }
+
     // Reachability guard: cap should land at or just above the 120s
     // low (the GA buffer/relaxation above already keeps it there in
     // normal operation) -- this only catches a cap resting
@@ -692,6 +800,19 @@ void AutoTraderBot::buyLow(const std::string& symbol, double live_price,
     // reject almost every setup even when a perfectly real, if
     // narrow, profit opportunity existed.
     if (have_high) {
+        // A low that is effectively equal to the recent average is not a
+        // dip. Waiting for at least a modest discount prevents a cold or
+        // flat quote window from buying the current market just because it
+        // has accumulated the minimum sample count.
+        constexpr double kMinEntryDiscountPct = 0.25;
+        if (swing_avg > 0.0 && cap >= swing_avg * (1.0 - kMinEntryDiscountPct / 100.0)) {
+            char buf[200];
+            std::snprintf(buf, sizeof(buf),
+                "skipping buy: low $%.2f is less than %.2f%% below average $%.2f",
+                cap, kMinEntryDiscountPct, swing_avg);
+            maybeLogStatus(symbol, buf);
+            return;
+        }
         if (swing_high <= cap) {
             char buf[200];
             std::snprintf(buf, sizeof(buf),
@@ -953,6 +1074,35 @@ void AutoTraderBot::sellAll(const std::string& symbol, double price, Position po
                          "MARKET SELL %d %s [forced: %s]",
                          pos.shares, symbol.c_str(), reason.c_str());
             note(buf);
+            if (request_immediate_poll) request_immediate_poll();
+        } catch (const std::exception& e) {
+            note("MARKET SELL failed " + symbol + ": " + e.what());
+        }
+        return;
+    }
+    if (auto* alpacaV2 = dynamic_cast<AlpacaV2Broker*>(broker_)) {
+        for (auto& o : broker_->acct().orders) {
+            if (o.symbol == symbol && o.side == "SELL" &&
+                (o.status == "OPEN" || o.status == "SUBMITTING") &&
+                o.note.find("forced market sell") != std::string::npos) {
+                return;
+            }
+        }
+        Order* existing = nullptr;
+        if (standingAutobotOrder(symbol, "SELL", existing)) {
+            broker_->cancel(existing->id);
+        }
+        broker_->cancelAutobotOrders(symbol);
+        try {
+            alpacaV2->submitMarketSell(
+                symbol, pos.shares, "autobot (forced market sell: " + reason + ")");
+            markTraded(symbol);
+            char buf[180];
+            std::snprintf(buf, sizeof(buf),
+                         "MARKET SELL %d %s [forced: %s]",
+                         pos.shares, symbol.c_str(), reason.c_str());
+            note(buf);
+            if (request_immediate_poll) request_immediate_poll();
         } catch (const std::exception& e) {
             note("MARKET SELL failed " + symbol + ": " + e.what());
         }
@@ -1107,10 +1257,32 @@ void AutoTraderBot::handleManualOverride(const std::string& symbol, double live_
 void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!enabled || live_price <= 0) return;
 
-    // A buy-side instant conversion opens a new position, so it must not
-    // be driven by a stale quote anchor. The remote UI path supplies the
-    // real anchor price (not LiveTicker's simulated display price).
+    const bool remoteBroker = dynamic_cast<AlpacaBroker*>(broker_) != nullptr ||
+                              dynamic_cast<AlpacaV2Broker*>(broker_) != nullptr;
     bool dataStale = market_cache_.isStale(symbol);
+
+    // A remote broker must be evaluated against Alpaca's real last trade,
+    // never the UI ticker's cosmetic random walk. When a usable quote is
+    // available, buys use the ask and sells/mark-to-market use the bid so a
+    // profit trigger cannot fire on a price at which a SELL cannot fill.
+    Quote anchor;
+    bool haveExecutableQuote = market_cache_.anchorQuote(symbol, anchor) &&
+                               anchor.has_bid_ask &&
+                               !anchor.bid_ask_estimated &&
+                               anchor.bid > 0.0 && anchor.ask > 0.0;
+    if (remoteBroker && anchor.price > 0.0) live_price = anchor.price;
+    double buy_trigger_price = live_price;
+    double sell_trigger_price = live_price;
+    if (haveExecutableQuote) {
+        buy_trigger_price = anchor.ask;
+        sell_trigger_price = anchor.bid;
+    } else if (remoteBroker && anchor.price > 0.0) {
+        // A last trade is still useful for building the swing window, but it
+        // is not safe enough to trigger an immediate conversion or a market
+        // profit exit without a current executable bid/ask.
+        buy_trigger_price = anchor.price;
+        sell_trigger_price = anchor.price;
+    }
 
     // Manual override replaces this bot's own decision for this
     // symbol entirely -- checked before any of the normal swing/
@@ -1149,13 +1321,6 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     // it to an immediate fill at the lowest price actually seen in
     // the last 30s instead of waiting for the broker's own book to
     // match the resting limit naturally.
-    double buy_trigger_price = live_price;
-    double sell_trigger_price = live_price;
-    Quote anchor;
-    if (market_cache_.anchorQuote(symbol, anchor) && anchor.has_bid_ask) {
-        buy_trigger_price = anchor.ask;
-        sell_trigger_price = anchor.bid;
-    }
     // Stale-cap-after-a-crash guard: a standing BUY resting far ABOVE
     // the real current ask (the opposite of the earlier AZO/PANW
     // gap-UP case) means the stock has genuinely crashed since the cap
@@ -1179,10 +1344,14 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
             broker_->cancel(staleBuy->id);
         }
     }
-    if (!dataStale) maybeInstantBuyOnDip(symbol, buy_trigger_price);
+    if (!dataStale && (!remoteBroker || haveExecutableQuote)) {
+        maybeInstantBuyOnDip(symbol, buy_trigger_price);
+    }
     // Symmetric sell-side trigger -- scoped to symbols with an open
     // SELL order resting, not to held positions.
-    maybeInstantSellOnRise(symbol, sell_trigger_price);
+    if (!remoteBroker || haveExecutableQuote) {
+        maybeInstantSellOnRise(symbol, sell_trigger_price);
+    }
     // Phase 3 safety requirement: never treat stale/missing data as a
     // valid trading opportunity. Exits (sell/panic-sell/force-exit)
     // are still allowed on stale data below — getting out of a
@@ -1205,7 +1374,13 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     // statistics this strategy depends on. Skipping those samples
     // keeps price_history_ grounded in reality-adjacent data instead
     // of an increasingly make-believe random walk.
-    if (!dataStale) recordPrice(symbol, live_price);
+    if (!dataStale) {
+        if (remoteBroker && anchor.price > 0.0) {
+            recordPrice(symbol, anchor.price, anchor.fetched_at);
+        } else {
+            recordPrice(symbol, live_price);
+        }
+    }
     trackFills(symbol);
     if (needsResearch(symbol)) research(symbol);
 
@@ -1223,24 +1398,76 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     bool haveAvg = snap.has_avg;
     double swingLow = snap.low, swingHigh = snap.high, swingAvg = snap.avg;
 
+    // None of this app's strategies are designed to hold a short --
+    // every exit check below is gated on pos.shares > 0, which made a
+    // real short (confirmed live, from a race that let two concurrent
+    // SELLs oversell the same position) completely invisible to every
+    // existing exit mechanism: the bot could neither see nor close it.
+    // Cover it immediately, unconditionally, regardless of price --
+    // "it needs to be impossible" means an existing short must also be
+    // closeable, not just prevented going forward.
+    if (pos.shares < 0) {
+        Order* existingCover = nullptr;
+        bool alreadyCovering = standingAutobotOrder(symbol, "BUY", existingCover) &&
+                               existingCover->note.find("cover short") != std::string::npos;
+        if (!alreadyCovering) {
+            try {
+                auto* alpaca = dynamic_cast<AlpacaBroker*>(broker_);
+                auto* alpacaV2 = alpaca ? nullptr : dynamic_cast<AlpacaV2Broker*>(broker_);
+                if (alpaca) {
+                    alpaca->submitMarket(symbol, "BUY", -pos.shares, "cover short");
+                } else if (alpacaV2) {
+                    alpacaV2->submitMarket(symbol, "BUY", -pos.shares, "cover short");
+                } else {
+                    broker_->submitLimit(symbol, "BUY", -pos.shares, sell_trigger_price * 1.01,
+                                        "", "autobot (cover short)");
+                }
+                note("COVER SHORT: BUY " + std::to_string(-pos.shares) + " " + symbol +
+                     " (should never have been short -- closing immediately)");
+            } catch (const std::exception& e) {
+                note("COVER SHORT failed " + symbol + ": " + e.what());
+            }
+        }
+        return;
+    }
+
     if (pos.shares > 0) {
-        double unrealized = (live_price - pos.avg_price) * pos.shares;
+        double sell_price = sell_trigger_price;
+        double unrealized = (sell_price - pos.avg_price) * pos.shares;
         double tradeOpenedTs;
         double peak;
         {
             std::lock_guard<std::mutex> lk(mu_);
             tradeOpenedTs = open_trade_ts_.count(symbol) ? open_trade_ts_[symbol] : nowTs();
-            peak = std::max(open_trade_peak_[symbol], live_price);
+            peak = std::max(open_trade_peak_[symbol], sell_price);
             open_trade_peak_[symbol] = peak;
         }
         double tradeAge = nowTs() - tradeOpenedTs;
         bool tooYoung = tradeAge < min_loss_exit_age_sec;
 
-        if (unrealized >= profit_lock_dollars) {
+        // haveExecutableQuote requires a clean, non-estimated bid/ask --
+        // appropriate for sellHigh()'s resting LIMIT target (which must
+        // be priced against a real bid to be reachable at all), but too
+        // strict for profit-lock specifically: sellAll() routes a
+        // remote broker through a true MARKET sell (submitMarketSell),
+        // which doesn't need a known bid to execute correctly -- Alpaca
+        // fills it at whatever the real bid is regardless of whether
+        // this app's own (free IEX) feed could see it. Gating profit-
+        // lock on haveExecutableQuote meant a thin/choppy symbol with a
+        // missing or estimated bid/ask silently blocked the exit even
+        // though unrealized (computed from the real last trade) was
+        // genuinely crossing the threshold -- confirmed live: unrealized
+        // sat above profit_lock_dollars with no sell firing. A real last
+        // trade price (anchor.price > 0) is enough to trust unrealized
+        // and safely fire a market exit.
+        bool haveUsablePrice = !remoteBroker || haveExecutableQuote ||
+                               (remoteBroker && anchor.price > 0.0);
+        if (haveUsablePrice && unrealized >= profit_lock_dollars) {
             char buf[32]; std::snprintf(buf, sizeof(buf), "profit lock +$%.2f", unrealized);
-            sellAll(symbol, live_price, pos, buf);
+            sellAll(symbol, sell_price, pos, buf);
             return;
         }
+        bool safeProfitExit = !remoteBroker || haveExecutableQuote;
 
         // Confirmed-downtrend exit: a position opened while the 20wk
         // AND 1yr trend both read "down" doesn't get to hold out for
@@ -1250,12 +1477,12 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         // min_loss_exit_age_sec (whichever condition is met first
         // wins; the loss-side 300s rules below still apply if this
         // position never gets there in time).
-        if (confirmedDowntrend(symbol) &&
-            live_price >= pos.avg_price * (1.0 + downtrend_sell_rise_pct / 100.0)) {
+        if (safeProfitExit && confirmedDowntrend(symbol) &&
+            sell_price >= pos.avg_price * (1.0 + downtrend_sell_rise_pct / 100.0)) {
             char buf[96]; std::snprintf(buf, sizeof(buf),
                 "confirmed-downtrend exit +%.1f%% rise (20wk+1yr both down)",
                 downtrend_sell_rise_pct);
-            sellAll(symbol, live_price, pos, buf);
+            sellAll(symbol, sell_price, pos, buf);
             return;
         }
 
@@ -1264,10 +1491,10 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         // smaller guaranteed gain instead of continuing to hold out
         // indefinitely -- mirrors the loss-side "stop waiting after
         // 300s" rule below, applied to the profit side instead.
-        if (!tooYoung && unrealized >= aged_profit_take_dollars) {
+        if (safeProfitExit && !tooYoung && unrealized >= aged_profit_take_dollars) {
             char buf[64]; std::snprintf(buf, sizeof(buf),
                 "aged profit-take +$%.2f (%.0fs old)", unrealized, tradeAge);
-            sellAll(symbol, live_price, pos, buf);
+            sellAll(symbol, sell_price, pos, buf);
             return;
         }
 
@@ -1282,12 +1509,12 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         // underwent exactly the kind of sharp reversal a panic check
         // exists to catch.
         double dropDollars = 0.0;
-        if (fastDropDetected(symbol, live_price, pos.shares, dropDollars)) {
+        if (fastDropDetected(symbol, sell_price, pos.shares, dropDollars)) {
             char buf[120];
             std::snprintf(buf, sizeof(buf),
                 "fast drop panic \xE2\x80\x94 lost $%.2f in the last %.0fs",
                 dropDollars, fast_drop_window_sec);
-            sellAll(symbol, live_price, pos, buf);
+            sellAll(symbol, sell_price, pos, buf);
             return;
         }
 
@@ -1298,8 +1525,8 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
         // noise before any real gain existed to give back).
         double peakGain = (peak - pos.avg_price) * pos.shares;
         if (peakGain >= trend_reversal_arm_dollars) {
-            double retraceDollars = (peak - live_price) * pos.shares;
-            double retracePct = (peak - live_price) / peak * 100.0;
+            double retraceDollars = (peak - sell_price) * pos.shares;
+            double retracePct = (peak - sell_price) / peak * 100.0;
             // Must still be above avg_price (a real gain, even if
             // smaller than the peak) for this to be "protecting a
             // profit that's giving itself back" rather than turning
@@ -1311,17 +1538,17 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
             // avg_price would get sold here at a loss, before either
             // of the two rules actually meant to govern losses ever
             // got a chance to apply.
-            if (live_price > pos.avg_price &&
+            if (safeProfitExit && sell_price > pos.avg_price &&
                 (retraceDollars >= trend_reversal_dollars || retracePct >= trend_reversal_pct)) {
                 char buf[160];
                 std::snprintf(buf, sizeof(buf),
                     "trend reversal \xE2\x80\x94 retraced $%.2f (%.2f%%) off peak $%.2f, "
                     "exiting before the gain round-trips", retraceDollars, retracePct, peak);
-                sellAll(symbol, live_price, pos, buf);
+                sellAll(symbol, sell_price, pos, buf);
                 return;
             }
         }
-        double pct = (live_price - pos.avg_price) / pos.avg_price * 100.0;
+        double pct = (sell_price - pos.avg_price) / pos.avg_price * 100.0;
 
         // Hard circuit-breaker: sells immediately regardless of
         // position age, overriding the 300s patience rule below. This
@@ -1332,7 +1559,7 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
             char buf[48];
             std::snprintf(buf, sizeof(buf), "panic sell %+.2f%% (%+.2f)",
                          pct, unrealized);
-            sellAll(symbol, live_price, pos, buf);
+            sellAll(symbol, sell_price, pos, buf);
             return;
         }
 
@@ -1378,22 +1605,98 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
                 std::snprintf(buf, sizeof(buf),
                     "300s stale at %+.2f%% \xE2\x80\x94 resting sell at best "
                     "price seen ($%.2f) instead of dumping at live ($%.2f)",
-                    pct, peak, live_price);
+                    pct, peak, sell_price);
                 maybeLogStatus(symbol, buf);
             } else {
-                char buf[32]; std::snprintf(buf, sizeof(buf), "300s force-exit at %+.2f%%", pct);
-                sellAll(symbol, live_price, pos, buf);
+                // peak itself is still a loss (nothing better was ever
+                // seen since open) -- rest the exit at the LEAST-bad
+                // price actually observed (peak), not whatever live_price
+                // happens to be right now. live_price can easily be
+                // worse than an earlier point in the same stale window;
+                // dumping at it instead of the best-seen price locks in
+                // a worse loss than necessary for no reason.
+                double target = std::round(peak * 100.0) / 100.0;
+                Order* existing = nullptr;
+                bool needsNew = true;
+                if (standingAutobotOrder(symbol, "SELL", existing)) {
+                    double drift = std::abs(target - existing->limit_price) /
+                                  existing->limit_price;
+                    needsNew = drift >= 0.02;
+                    if (needsNew) broker_->cancel(existing->id);
+                }
+                if (needsNew) {
+                    try {
+                        broker_->submitLimit(symbol, "SELL", pos.shares, target,
+                                           "", "autobot (300s force-exit, least-loss)");
+                        markTraded(symbol);
+                    } catch (const std::exception& e) {
+                        note("SELL failed " + symbol + ": " + e.what());
+                    }
+                }
+                char buf[180];
+                std::snprintf(buf, sizeof(buf),
+                    "300s force-exit at %+.2f%% \xE2\x80\x94 resting sell at least-bad "
+                    "price seen ($%.2f) instead of dumping at live ($%.2f)",
+                    pct, peak, sell_price);
+                maybeLogStatus(symbol, buf);
             }
             return;
         }
-        if (pct >= take_profit_pct) {
+        if (safeProfitExit && pct >= take_profit_pct) {
             char buf[32]; std::snprintf(buf, sizeof(buf), "TP %+.2f%%", pct);
-            sellAll(symbol, live_price, pos, buf);
+            sellAll(symbol, sell_price, pos, buf);
+            return;
+        }
+        // Minimum hold before a plain profit-take sell is allowed to
+        // fire -- profit-lock/panic/downtrend/aged-profit-take above
+        // are hard overrides and still fire immediately regardless.
+        // Longer (10 min) during the app's own startup grace period,
+        // since the 5-min rolling window itself is still warming up
+        // right after launch and an even-fresher target would be based
+        // on very little real data.
+        double minHold = (nowTs() - process_start_ts_) < kStartupGraceSec
+            ? kMinHoldStartupSec : kMinHoldSec;
+        bool heldLongEnough = tradeAge >= minHold;
+
+        // 5-day flat/near-breakeven trend override: this symbol's last
+        // 5 trading days netted out flat (within 0.1%), so instead of
+        // selling at the ordinary 5-min rolling high, hold out for
+        // whichever high price level actually recurred across those 5
+        // days -- willing to wait up to 28h for it to come back around,
+        // since a flat 5-day range means today's 5-min high is likely
+        // not the real opportunity here.
+        FlatTrendInfo flatInfo = flatTrendSnapshot(symbol);
+        if (flatInfo.computed && flatInfo.is_flat && flatInfo.recurring_high > pos.avg_price) {
+            if (tradeAge < kFlatTrendMaxHoldSec) {
+                if (heldLongEnough) {
+                    sellHigh(symbol, pos, flatInfo.recurring_high);
+                    consumeDecision(symbol, sell_price);
+                } else {
+                    maybeLogStatus(symbol, "flat 5-day trend -- waiting out min hold before "
+                                          "targeting recurring high $" +
+                                          std::to_string(flatInfo.recurring_high));
+                }
+            } else {
+                // 28h hold exhausted without the recurring high coming
+                // back -- fall through to the normal swing-high target
+                // below instead of waiting forever.
+                if (haveHigh && heldLongEnough) {
+                    sellHigh(symbol, pos, swingHigh);
+                    consumeDecision(symbol, sell_price);
+                }
+            }
+            return;
+        }
+
+        if (!heldLongEnough) {
+            maybeLogStatus(symbol, "holding -- minimum hold not reached yet (" +
+                          std::to_string(static_cast<int>(tradeAge)) + "s/" +
+                          std::to_string(static_cast<int>(minHold)) + "s)");
             return;
         }
         if (haveHigh) {
             sellHigh(symbol, pos, swingHigh);
-            consumeDecision(symbol, live_price);
+            consumeDecision(symbol, sell_price);
         } else {
             maybeLogStatus(symbol, "holding, not enough swing history for a sell target yet");
         }
@@ -1434,9 +1737,9 @@ void AutoTraderBot::evaluate(const std::string& symbol, double live_price) {
     if (!dataStale && sentiment >= minSentiment &&
         RiskManager::hasPositionCapacity(openPositionCount(), max_positions) &&
         haveAvg && momentumOk && weeklyOk) {
-        buyLow(symbol, live_price, swingAvg, sentiment, haveHigh ? swingLow : 0.0,
+        buyLow(symbol, buy_trigger_price, swingAvg, sentiment, haveHigh ? swingLow : 0.0,
               swingHigh, haveHigh);
-        consumeDecision(symbol, live_price);
+        consumeDecision(symbol, buy_trigger_price);
     } else {
         std::ostringstream reasons;
         bool first = true;

@@ -38,20 +38,18 @@ public:
     void updateAnchor(const std::string& symbol, const Quote& q) {
         std::lock_guard<std::mutex> lk(mu_);
         auto& e = cache_[symbol];
-        // Bid/ask ownership belongs entirely to updateBidAsk() (see its
-        // own comment) -- preserve whatever it last set rather than
-        // overwriting with q's (deliberately stripped, see UiApp::
-        // requestQuote()) bid/ask every ~15s quote poll. Without this,
-        // updateBidAsk()'s 60s-fresh values got wiped back to 0/false
-        // by the very next poll, making Bid/Ask flicker in for a few
-        // seconds right after each 60s refresh and then vanish again.
-        double preservedBid = e.last_real_quote.bid;
-        double preservedAsk = e.last_real_quote.ask;
-        bool preservedHasBidAsk = e.last_real_quote.has_bid_ask;
         e.last_real_quote = q;
-        e.last_real_quote.bid = preservedBid;
-        e.last_real_quote.ask = preservedAsk;
-        e.last_real_quote.has_bid_ask = preservedHasBidAsk;
+        // A valid broker quote is authoritative and must be refreshed on
+        // every poll. If the provider returned no usable bid/ask, preserve
+        // the last derived display quote instead of wiping it out every
+        // 15 seconds. The estimated flag makes sure callers never mistake
+        // that derived value for an executable quote.
+        if (!q.has_bid_ask || q.bid_ask_estimated) {
+            e.last_real_quote.bid = e.derived_bid;
+            e.last_real_quote.ask = e.derived_ask;
+            e.last_real_quote.has_bid_ask = e.has_derived_bid_ask;
+            e.last_real_quote.bid_ask_estimated = e.has_derived_bid_ask;
+        }
         e.anchor_fetched_at = q.fetched_at;
         e.has_anchor = true;
     }
@@ -62,12 +60,22 @@ public:
     // intentionally decoupled from updateAnchor()'s per-quote-poll
     // cadence (~15s) so Bid/Ask hold steady for a full minute at a
     // time instead of jittering with every poll.
-    void updateBidAsk(const std::string& symbol, double bid, double ask) {
+    void updateBidAsk(const std::string& symbol, double bid, double ask,
+                      bool estimated = true) {
         std::lock_guard<std::mutex> lk(mu_);
         auto& e = cache_[symbol];
-        e.last_real_quote.bid = bid;
-        e.last_real_quote.ask = ask;
-        e.last_real_quote.has_bid_ask = true;
+        e.derived_bid = bid;
+        e.derived_ask = ask;
+        e.has_derived_bid_ask = bid > 0.0 && ask > 0.0;
+        // Never replace a valid executable broker quote with a derived
+        // history estimate. The estimate remains available for display
+        // only when no valid broker bid/ask exists.
+        if (!e.last_real_quote.has_bid_ask || e.last_real_quote.bid_ask_estimated) {
+            e.last_real_quote.bid = bid;
+            e.last_real_quote.ask = ask;
+            e.last_real_quote.has_bid_ask = e.has_derived_bid_ask;
+            e.last_real_quote.bid_ask_estimated = estimated;
+        }
     }
 
     // Called every tick with the current displayable price (real or
@@ -154,6 +162,9 @@ private:
         double current_price = 0.0;
         DataSource current_source = DataSource::Simulated;
         double current_updated_at = 0.0;
+        double derived_bid = 0.0;
+        double derived_ask = 0.0;
+        bool has_derived_bid_ask = false;
     };
 
     mutable std::mutex mu_;

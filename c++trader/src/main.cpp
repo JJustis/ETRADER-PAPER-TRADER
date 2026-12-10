@@ -4,8 +4,12 @@
 #include <GLFW/glfw3.h>
 #include <chrono>
 #include <cstdio>
+#include <thread>
 
 #include "brokers/PaperBroker.h"
+#include "brokers/PaperTrader2Broker.h"
+#include "brokers/PaperTrader3Broker.h"
+#include "brokers/PaperTrader4Broker.h"
 #include "market/MarketData.h"
 #include "market/MarketCache.h"
 #include "core/DecisionManager.h"
@@ -16,6 +20,7 @@
 #include "core/AlpacaCredentials.h"
 #include "risk/AccountRiskManager.h"
 #include "brokers/AlpacaBroker.h"
+#include "brokers/AlpacaV2Broker.h"
 #include "strategies/ClassicSwingBot.h"
 #include "strategies/VolAdaptiveBot.h"
 #include <memory>
@@ -27,8 +32,10 @@ static void glfwErrorCallback(int error, const char* description) {
 
 static std::string hhmmssForLog() {
     auto t = std::time(nullptr);
+    struct tm tmResult;
+    localtime_r(&t, &tmResult);
     char buf[16];
-    std::strftime(buf, sizeof(buf), "%H:%M:%S", std::localtime(&t));
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", &tmResult);
     return buf;
 }
 
@@ -58,6 +65,21 @@ int main() {
     ImGui_ImplOpenGL3_Init(glsl_version);
 
     PaperBroker broker(10000.0);
+    // Second local paper account that reproduces the Alpaca V2 engine's
+    // order lifecycle (SUBMITTING placeholder -> poll-driven OPEN ->
+    // fill) with no network calls. Selectable from the broker dropdown
+    // so the two local fill models can be compared side by side.
+    PaperTrader2Broker paperTrader2(10000.0);
+    // Clone of paperTrader2, created as a starting point for a separate
+    // new strategy -- same engine/lifecycle, kept fully independent so
+    // experimenting here can never affect paperTrader2's own account.
+    PaperTrader3Broker paperTrader3(10000.0);
+    // Same strategy/engine as paperTrader3, mirrored onto LIVE Alpaca
+    // (real money) instead of paper -- see its mirror_fill_ wiring below,
+    // set only if live credentials are actually configured. $100 starting
+    // cash, not the usual $10,000 default: this is real money and the
+    // live account currently has no funded balance.
+    PaperTrader4Broker paperTrader4(100.0);
     MarketData market;
     MarketCache marketCache(90.0); // 90s max anchor age before data is stale
     // Floor lowered from 50 to 25: with this strategy's realistic move
@@ -71,6 +93,14 @@ int main() {
     AutoTraderBot bot(broker, market, marketCache, decisions, risk);
     UiApp app(broker, market, bot, marketCache, decisions);
     app.registerBroker("Paper (local)", broker);
+    app.registerBroker("PaperTrader2", paperTrader2);
+    app.registerBroker("PaperTrader3", paperTrader3);
+    app.registerBroker("PaperTrader4 (live mirror)", paperTrader4);
+    // Lets a forced market sell on a remote broker get its fill
+    // confirmed immediately instead of waiting up to 5s for the next
+    // scheduled poll -- see AutoTraderBot::request_immediate_poll's
+    // comment.
+    bot.request_immediate_poll = [&app]() { app.pollRemoteBrokerNow(); };
 
     // Verbatim-ported classic strategy (see ClassicSwingBot.h), bound
     // to the same broker the current bot starts on -- UiApp::setBroker()
@@ -94,6 +124,7 @@ int main() {
     // production credential pair at the API level here).
     AlpacaCredentials alpacaCreds = AlpacaCredentials::load();
     std::unique_ptr<AlpacaBroker> alpacaPaper, alpacaLive;
+    std::unique_ptr<AlpacaV2Broker> alpacaPaperV2;
     if (alpacaCreds.hasCredentials()) {
         AlpacaConfig paperCfg;
         paperCfg.api_key = alpacaCreds.api_key;
@@ -103,12 +134,14 @@ int main() {
         try {
             alpacaPaper->loadAccount();
             app.registerBroker("Alpaca Paper", *alpacaPaper, /*is_remote=*/true);
-            // Default to Alpaca Paper when credentials are configured
-            // -- UiApp/AutoTraderBot are constructed bound to the
-            // local PaperBroker above, so registering Alpaca doesn't
-            // by itself make it active; this explicit setBroker() is
-            // what actually switches the live pointer.
-            app.setBroker(*alpacaPaper);
+            // Full fill-history replay (for correct retroactive P&L on
+            // restored trades) runs on its own background thread --
+            // paginating through an account's entire history made the
+            // whole app visibly hang for 10-20+ seconds on startup
+            // when it ran synchronously inside loadAccount().
+            std::thread([alpaca = alpacaPaper.get()]() {
+                alpaca->loadHistoricalFillsInBackground();
+            }).detach();
         } catch (const std::exception& e) {
             // Logged to the bot's own log (visible in the UI on
             // launch), not just stderr -- a GUI app launched without a
@@ -123,6 +156,54 @@ int main() {
                 "Restart the app to retry.";
             std::fprintf(stderr, "%s\n", msg.c_str());
             bot.log.push_front(hhmmssForLog() + "  " + msg);
+        }
+
+        // AlpacaV2Broker: same real paper-account credentials, but its
+        // local bookkeeping is a direct clone of PaperBroker's proven
+        // formulas (avg-cost positions, incremental realized_pnl)
+        // instead of AlpacaBroker's re-derive-from-/account approach --
+        // offered as a separate dropdown entry so the two engines can
+        // be compared against the same real account without either
+        // one's bugs (past or future) affecting the other.
+        {
+            AlpacaConfig paperV2Cfg;
+            paperV2Cfg.api_key = alpacaCreds.api_key;
+            paperV2Cfg.api_secret = alpacaCreds.api_secret;
+            paperV2Cfg.paper = true;
+            alpacaPaperV2 = std::make_unique<AlpacaV2Broker>(paperV2Cfg, 0.0);
+            try {
+                alpacaPaperV2->loadAccount();
+                app.registerBroker("Alpaca Paper (v2 engine)", *alpacaPaperV2, /*is_remote=*/true);
+                // V2's bookkeeping is the one built directly from
+                // PaperBroker's proven formulas -- default to it over
+                // the original AlpacaBroker when credentials are
+                // configured, since that's the one actually meant to
+                // "work like the paper trader."
+                app.setBroker(*alpacaPaperV2);
+
+                // PaperTrader3's own local matching/decision logic stays
+                // completely untouched -- this only mirrors each real
+                // fill it already decided onto Alpaca as a real market
+                // order, fire-and-forget, so PaperTrader3's proven
+                // strategy also executes for real without any change to
+                // how or when it trades.
+                paperTrader3.mirror_fill_ = [v2 = alpacaPaperV2.get()](
+                        const std::string& symbol, const std::string& side, int shares) {
+                    try {
+                        v2->submitMarket(symbol, side, shares, "papertrader3 mirror");
+                    } catch (...) {
+                        // Mirror is best-effort -- PaperTrader3's own
+                        // ledger must never be affected by a failed or
+                        // rejected real-side order.
+                    }
+                };
+            } catch (const std::exception& e) {
+                std::string msg = std::string("Alpaca Paper (v2 engine) failed to load: ") + e.what() +
+                    " \xE2\x80\x94 not available in the Broker dropdown this session. "
+                    "Restart the app to retry.";
+                std::fprintf(stderr, "%s\n", msg.c_str());
+                bot.log.push_front(hhmmssForLog() + "  " + msg);
+            }
         }
 
         // Live requires its OWN key pair -- Alpaca issues genuinely
@@ -141,6 +222,34 @@ int main() {
             try {
                 alpacaLive->loadAccount();
                 app.registerBroker("Alpaca LIVE (real money)", *alpacaLive, /*is_remote=*/true);
+
+                // PaperTrader4 is PaperTrader3's exact strategy/engine --
+                // its own local decision logic/ledger is untouched; this
+                // only mirrors each real fill it decides onto LIVE
+                // Alpaca as a real market order, fire-and-forget, same
+                // pattern as paperTrader3's paper mirror above.
+                paperTrader4.mirror_fill_ = [live = alpacaLive.get()](
+                        const std::string& symbol, const std::string& side, int shares) {
+                    try {
+                        live->submitMarket(symbol, side, shares, "papertrader4 live mirror");
+                    } catch (...) {
+                        // Best-effort -- PaperTrader4's own local ledger
+                        // must never be affected by a failed/rejected
+                        // real-side order.
+                    }
+                };
+
+                // Independent of which broker is active in the dropdown
+                // -- shows live Alpaca's real price on every open symbol
+                // tab via the "Alpaca Live" readout, regardless of
+                // selection.
+                app.setLiveAlpacaQuoteFetcher([live = alpacaLive.get()](const std::string& symbol) -> double {
+                    try {
+                        return live->fetchQuote(symbol);
+                    } catch (...) {
+                        return 0.0;
+                    }
+                });
             } catch (const std::exception& e) {
                 // A live-account load failure here is a real problem
                 // (unlike the old shared-key version, these are
